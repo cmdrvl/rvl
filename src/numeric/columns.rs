@@ -5,6 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use cmdrvl_core::exact_decimal::DecimalError;
+
 use crate::csv::records::NormalizedRecord;
 use crate::numeric::missing::is_missing_token;
 use crate::numeric::parse::parse_numeric;
@@ -55,11 +57,25 @@ pub struct MissingnessError<RowId> {
 pub enum ColumnTypingError<RowId> {
     MixedTypes(MixedTypesError<RowId>),
     Missingness(MissingnessError<RowId>),
+    NumericParse(NumericParseError<RowId>),
+}
+
+/// A token was numeric but exceeded the bounded exact-decimal contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumericParseError<RowId> {
+    pub row_id: RowId,
+    pub column: Vec<u8>,
+    pub side: Side,
+    pub error: DecimalError,
 }
 
 /// Minimal access to CSV fields for column typing.
 pub trait FieldAccess {
     fn field(&self, index: usize) -> &[u8];
+
+    fn is_text(&self, _index: usize) -> bool {
+        false
+    }
 }
 
 impl<'a> FieldAccess for NormalizedRecord<'a> {
@@ -77,6 +93,22 @@ impl FieldAccess for Vec<Vec<u8>> {
 impl FieldAccess for &[Vec<u8>] {
     fn field(&self, index: usize) -> &[u8] {
         self.get(index).map(|v| v.as_slice()).unwrap_or(b"")
+    }
+}
+
+/// A record plus the type bits retained by a non-CSV reader.
+pub struct TypedRecord<'a> {
+    pub fields: &'a [Vec<u8>],
+    pub text_fields: &'a [bool],
+}
+
+impl FieldAccess for TypedRecord<'_> {
+    fn field(&self, index: usize) -> &[u8] {
+        self.fields.get(index).map(|v| v.as_slice()).unwrap_or(b"")
+    }
+
+    fn is_text(&self, index: usize) -> bool {
+        self.text_fields.get(index).copied().unwrap_or(false)
     }
 }
 
@@ -187,7 +219,24 @@ where
                     (old_raw, Side::Old, Side::New)
                 };
 
-                if parse_numeric(present_raw).is_some() {
+                let present_is_text = match present_side {
+                    Side::Old => old.is_text(state.column.old_index),
+                    Side::New => new.is_text(state.column.new_index),
+                };
+                let present_num = if present_is_text {
+                    Ok(None)
+                } else {
+                    parse_numeric(present_raw)
+                }
+                .map_err(|error| {
+                    ColumnTypingError::NumericParse(NumericParseError {
+                        row_id: row_id.clone(),
+                        column: state.column.name.clone(),
+                        side: present_side,
+                        error,
+                    })
+                })?;
+                if present_num.is_some() {
                     if tolerate_nullity {
                         if let Some(non_numeric) = state.first_non_numeric.take() {
                             return Err(ColumnTypingError::MixedTypes(MixedTypesError {
@@ -221,8 +270,32 @@ where
                 continue;
             }
 
-            let old_num = parse_numeric(old_raw);
-            let new_num = parse_numeric(new_raw);
+            let old_num = if old.is_text(state.column.old_index) {
+                Ok(None)
+            } else {
+                parse_numeric(old_raw)
+            }
+            .map_err(|error| {
+                ColumnTypingError::NumericParse(NumericParseError {
+                    row_id: row_id.clone(),
+                    column: state.column.name.clone(),
+                    side: Side::Old,
+                    error,
+                })
+            })?;
+            let new_num = if new.is_text(state.column.new_index) {
+                Ok(None)
+            } else {
+                parse_numeric(new_raw)
+            }
+            .map_err(|error| {
+                ColumnTypingError::NumericParse(NumericParseError {
+                    row_id: row_id.clone(),
+                    column: state.column.name.clone(),
+                    side: Side::New,
+                    error,
+                })
+            })?;
 
             match (old_num.is_some(), new_num.is_some()) {
                 (true, true) => {
@@ -373,14 +446,13 @@ mod tests {
             (2u64, record(&[b"foo"]), record(&[b"bar"])),
         ];
         let err = detect_numeric_columns(&columns, rows).unwrap_err();
-        match err {
-            ColumnTypingError::MixedTypes(detail) => {
-                assert_eq!(detail.row_id, 2);
-                assert_eq!(detail.side, Side::Old);
-                assert_eq!(detail.value, b"foo".to_vec());
-            }
-            _ => panic!("expected mixed types"),
-        }
+        assert!(matches!(&err, ColumnTypingError::MixedTypes(_)));
+        let ColumnTypingError::MixedTypes(detail) = err else {
+            return;
+        };
+        assert_eq!(detail.row_id, 2);
+        assert_eq!(detail.side, Side::Old);
+        assert_eq!(detail.value, b"foo".to_vec());
     }
 
     #[test]
@@ -391,14 +463,13 @@ mod tests {
             (2u64, record(&[b"1"]), record(&[b"2"])),
         ];
         let err = detect_numeric_columns(&columns, rows).unwrap_err();
-        match err {
-            ColumnTypingError::MixedTypes(detail) => {
-                assert_eq!(detail.row_id, 1);
-                assert_eq!(detail.side, Side::Old);
-                assert_eq!(detail.value, b"foo".to_vec());
-            }
-            _ => panic!("expected mixed types"),
-        }
+        assert!(matches!(&err, ColumnTypingError::MixedTypes(_)));
+        let ColumnTypingError::MixedTypes(detail) = err else {
+            return;
+        };
+        assert_eq!(detail.row_id, 1);
+        assert_eq!(detail.side, Side::Old);
+        assert_eq!(detail.value, b"foo".to_vec());
     }
 
     #[test]
@@ -406,14 +477,13 @@ mod tests {
         let columns = vec![column("a", 0, 0)];
         let rows = vec![(7u64, record(&[b""]), record(&[b"9"]))];
         let err = detect_numeric_columns(&columns, rows).unwrap_err();
-        match err {
-            ColumnTypingError::Missingness(detail) => {
-                assert_eq!(detail.row_id, 7);
-                assert_eq!(detail.missing_side, Side::Old);
-                assert_eq!(detail.present_value, b"9".to_vec());
-            }
-            _ => panic!("expected missingness"),
-        }
+        assert!(matches!(&err, ColumnTypingError::Missingness(_)));
+        let ColumnTypingError::Missingness(detail) = err else {
+            return;
+        };
+        assert_eq!(detail.row_id, 7);
+        assert_eq!(detail.missing_side, Side::Old);
+        assert_eq!(detail.present_value, b"9".to_vec());
     }
 
     #[test]
@@ -435,13 +505,12 @@ mod tests {
             (2u64, record(&[b"1"]), record(&[b"2"])),
         ];
         let err = detect_numeric_columns(&columns, rows).unwrap_err();
-        match err {
-            ColumnTypingError::MixedTypes(detail) => {
-                assert_eq!(detail.row_id, 1);
-                assert_eq!(detail.side, Side::New);
-                assert_eq!(detail.value, b"foo".to_vec());
-            }
-            _ => panic!("expected mixed types"),
-        }
+        assert!(matches!(&err, ColumnTypingError::MixedTypes(_)));
+        let ColumnTypingError::MixedTypes(detail) = err else {
+            return;
+        };
+        assert_eq!(detail.row_id, 1);
+        assert_eq!(detail.side, Side::New);
+        assert_eq!(detail.value, b"foo".to_vec());
     }
 }

@@ -283,6 +283,7 @@ fn render_example_line(detail: &RefusalDetail, old_name: &str, new_name: &str) -
             record,
         } => {
             let what = match quantity {
+                OverflowQuantity::Input => "a numeric input",
                 OverflowQuantity::Delta => "the difference between the two values",
                 OverflowQuantity::TotalChange => "the total change",
             };

@@ -36,7 +36,7 @@ Two CSV exports. 50,000 numeric cells. Your boss wants to know what changed and 
 
 ## Input formats
 
-rvl reads CSV, TSV, JSONL / NDJSON, Parquet and XLSX/XLS, chosen by file extension, and the old and new files may be different formats. CSV and TSV (and any other extension) go through rvl's own reader exactly as before. JSONL, Parquet and Excel go through the shared [`cmdrvl-tabular`](https://github.com/cmdrvl/tabular) reader, which renders every value to one canonical text form; rvl then feeds that text, in memory, to the same CSV pipeline, so the same data gives the same comparison in any container (`tests/formats.rs` runs all 25 old × new pairings of the five formats against the CSV result, redacted and `--explicit`).
+rvl reads CSV, TSV, JSONL / NDJSON, Parquet and XLSX/XLS, chosen by file extension, and the old and new files may be different formats. CSV and TSV (and any other extension) go through rvl's own reader exactly as before. JSONL, Parquet and Excel go through the shared [`cmdrvl-tabular`](https://github.com/cmdrvl/tabular) reader, which renders every value to one canonical text form; rvl then feeds that text, in memory, to the same CSV pipeline, so the same data gives the same comparison in any container (`tests/formats.rs` runs all 25 old × new pairings of the five formats against the CSV result, redacted and `--explicit`). For JSONL, rvl also retains whether each source cell was a JSON string or number: numeric comparisons use exact decimals, while a JSON string such as `"1"` never becomes numeric key `1`.
 
 - **Worksheets:** `--sheet <name|index>` picks the sheet for both files; `--old-sheet` / `--new-sheet` override per side. A workbook with several sheets and no sheet flag refuses `E_INPUT_FORMAT` (`detail.tabular_code` = `E_AMBIGUOUS_SHEET`, with the sheet list).
 - **Refusals:** anything the shared reader refuses (a Parquet binary or nested column, an unsupported Excel cell, a file whose content disagrees with its extension, an unknown sheet) is `E_INPUT_FORMAT`, with the reader's typed code and coordinates in `detail` and never a cell value. A missing file is the ordinary `E_IO`.
@@ -201,7 +201,7 @@ Next: choose a unique key column or dedupe the data, then rerun.
 
 **Row-order mode** (no `--key`): rows align by position. Requires identical non-blank row counts. If rvl detects that rows are shuffled (via key discovery), it refuses with `E_NEED_KEY` and suggests a `--key` to use.
 
-**Key mode** (`--key <column>`): rows align by matching key values. Key values are ASCII-trimmed, must be non-empty and unique within each file, and must match exactly between files. Any violation produces a specific refusal (`E_NO_KEY`, `E_KEY_EMPTY`, `E_KEY_DUP`, `E_KEY_MISMATCH`).
+**Key mode** (`--key <column>`): rows align by matching key values. Key values are ASCII-trimmed, must be non-empty and unique within each file, and must match exactly between files. Numeric spellings are compared as exact mathematical values (`1`, `1.0`, `1.00` and `1e0` match); JSON strings remain strings and do not match numeric keys. Any violation produces a specific refusal (`E_NO_KEY`, `E_KEY_EMPTY`, `E_KEY_DUP`, `E_KEY_MISMATCH`).
 
 ### Numeric Columns
 
@@ -218,7 +218,7 @@ Only columns present in **both** files are compared. Only numeric columns are di
 
 ### Tolerance
 
-Absolute noise floor applied per-cell. If `abs(new - old) <= tolerance`, the delta is treated as zero (no contribution). Default: `1e-9`. There is no relative/percentage tolerance in v0.
+Absolute noise floor applied per-cell. If `abs(new - old) <= tolerance`, the delta is treated as zero (no contribution). The comparison uses exact decimal arithmetic; the original CLI token controls the tolerance, so a value such as `1.1000000000000000001` is not rounded to binary `f64` before the verdict. Default: `1e-9`. There is no relative/percentage tolerance in v0.
 
 `max_abs_delta` in the output tracks the largest raw delta observed (before zeroing) for transparency.
 

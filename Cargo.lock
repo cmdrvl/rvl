@@ -650,7 +650,7 @@ dependencies = [
 [[package]]
 name = "cmdrvl-core"
 version = "0.1.0"
-source = "git+https://github.com/cmdrvl/core?rev=9cdf14a55f33fd8f426cbeb54fca478885239e7c#9cdf14a55f33fd8f426cbeb54fca478885239e7c"
+source = "git+https://github.com/cmdrvl/core?rev=b586ad3#b586ad301501142a663c9905ea243ba268047125"
 dependencies = [
  "blake3",
  "hmac",
@@ -662,10 +662,11 @@ dependencies = [
 [[package]]
 name = "cmdrvl-tabular"
 version = "0.0.1"
-source = "git+https://github.com/cmdrvl/tabular?rev=e83afb0ebe848a58c888cf619b105cbad19852e6#e83afb0ebe848a58c888cf619b105cbad19852e6"
+source = "git+https://github.com/cmdrvl/tabular?rev=f189e2d#f189e2d8aea29361807d3b8c97125c13d94de7b0"
 dependencies = [
  "bytes",
  "calamine",
+ "cmdrvl-core",
  "csv",
  "parquet",
  "serde",

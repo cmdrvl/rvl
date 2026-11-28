@@ -9,6 +9,7 @@ use crate::alignment::key_join::KeyValue;
 use crate::diff::heap::OverflowQuantity;
 use crate::format::ident_human::render_identifier_human;
 use crate::format::ident_json::encode_identifier_json;
+use crate::format::key::display_key_component;
 use crate::redaction::{Marker, Namespace, frame_components};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,12 +166,14 @@ impl RefusalDetail {
     }
 
     pub fn data_key_components_json(&self, key: &[Vec<u8>]) -> Vec<String> {
-        key.iter().map(|part| self.data_ident_json(part)).collect()
+        key.iter()
+            .map(|part| self.data_ident_json(display_key_component(part)))
+            .collect()
     }
 
     pub fn data_key_human(&self, key: &[Vec<u8>]) -> String {
         key.iter()
-            .map(|part| self.data_ident_human(part))
+            .map(|part| self.data_ident_human(display_key_component(part)))
             .collect::<Vec<_>>()
             .join(" + ")
     }
@@ -178,7 +181,11 @@ impl RefusalDetail {
 
 /// One marker for the whole key tuple, so the tuple's arity is not revealed either.
 fn mark_key(marker: &mut Marker<'_>, key: &KeyValue) -> KeyValue {
-    let text = marker.mark(Namespace::Row, &frame_components(key));
+    let display_key: Vec<Vec<u8>> = key
+        .iter()
+        .map(|component| display_key_component(component).to_vec())
+        .collect();
+    let text = marker.mark(Namespace::Row, &frame_components(&display_key));
     KeyValue::from(vec![text.into_bytes()])
 }
 
@@ -299,8 +306,8 @@ pub enum RefusalKind {
         top_k_coverage: f64,
         threshold: f64,
     },
-    /// Both inputs are finite but a difference or the total is not, so there is no verdict.
-    /// Carries no numbers: the non-finite result is not printable and the values are data.
+    /// A numeric input or exact arithmetic operation exceeded the bounded contract, so there is
+    /// no verdict. Carries no numbers: the refused value is data.
     NumericOverflow {
         quantity: OverflowQuantity,
         /// Raw column bytes of the first cell at which the overflow appeared.

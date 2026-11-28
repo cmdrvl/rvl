@@ -10,12 +10,13 @@ use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
+use cmdrvl_core::exact_decimal::ExactDecimal;
 use csv::ByteRecord;
 use serde_json::{Value, json};
 
 use crate::alignment::key_discovery::{KeyRow, discover_key_candidates};
 use crate::alignment::key_join::{
-    KeyAlignedRow, KeyJoinError, KeyMembership, KeyValue, OwnedRecord, build_key_map,
+    KeyAlignedRow, KeyJoinError, KeyMembership, KeyValue, OwnedRecord, build_key_map_with_text,
     join_key_maps, join_overlapping_key_maps,
 };
 use crate::alignment::key_parse::parse_key_identifier;
@@ -31,21 +32,22 @@ use crate::csv::input::{
 use crate::csv::parser::{EscapeMode, build_reader, detect_escape_mode};
 use crate::csv::records::normalize_record;
 use crate::csv::sep::{SepScan, scan_first_non_blank_line};
-use crate::diff::coverage::{CoverageDecision, evaluate_coverage};
-use crate::diff::heap::{DiffAccumulator, OverflowQuantity};
-use crate::diff::order::{CellId, RowId, TieBreaker, sort_contributors};
-use crate::diff::tolerance::ToleranceTracker;
+use crate::diff::heap::OverflowQuantity;
+use crate::diff::order::{CellId, RowId, TieBreaker};
 use crate::format::ident_human::render_identifier_human;
 use crate::format::ident_json::encode_identifier_json;
-use crate::format::key::{encode_key_components_json, encode_key_label_json, render_key_human};
+use crate::format::key::{
+    display_key_component, encode_key_components_json, encode_key_label_json, render_key_human,
+};
 use crate::lock::LockReceipt;
 #[cfg(feature = "cli")]
 use crate::lock::{LockFailure, LockSet, LockfileError, merge_receipts};
 use crate::normalize::headers::normalize_headers_with_aliases;
 use crate::numeric::columns::{
-    ColumnIntersection, ColumnTypingError, Side as ColumnSide, detect_numeric_columns_with,
-    intersect_headers,
+    ColumnIntersection, ColumnTypingError, Side as ColumnSide, TypedRecord,
+    detect_numeric_columns_with, intersect_headers,
 };
+use crate::numeric::exact::{CoverageDecision, abs_diff, checked_add, evaluate_coverage};
 use crate::numeric::missing::is_missing_token;
 use crate::numeric::parse::parse_numeric;
 use crate::output::human::header::{
@@ -114,6 +116,12 @@ struct ParsedCsv {
     escape: EscapeMode,
     headers: Vec<Vec<u8>>,
     records: Vec<OwnedRecord>,
+    text_cells: Vec<Vec<bool>>,
+}
+
+struct InputBytes {
+    bytes: Vec<u8>,
+    text_cells: Vec<Vec<bool>>,
 }
 
 struct RefusalPayload {
@@ -658,11 +666,12 @@ fn run_key_mode(
     let rows_old = old.records.len() as u64;
     let rows_new = new.records.len() as u64;
 
-    let old_map = match build_key_map(
+    let old_map = match build_key_map_with_text(
         old.records
             .into_iter()
             .enumerate()
-            .map(|(idx, record)| ((idx + 1) as u64, record)),
+            .zip(old.text_cells)
+            .map(|((idx, record), text)| ((idx + 1) as u64, record, text)),
         &old_key_indices,
     ) {
         Ok(map) => map,
@@ -679,11 +688,12 @@ fn run_key_mode(
         }
     };
 
-    let new_map = match build_key_map(
+    let new_map = match build_key_map_with_text(
         new.records
             .into_iter()
             .enumerate()
-            .map(|(idx, record)| ((idx + 1) as u64, record)),
+            .zip(new.text_cells)
+            .map(|((idx, record), text)| ((idx + 1) as u64, record, text)),
         &new_key_indices,
     ) {
         Ok(map) => map,
@@ -838,6 +848,8 @@ fn run_row_order(
         AlignmentContext::RowOrder {
             old_rows: old.records,
             new_rows: new.records,
+            old_text_cells: old.text_cells,
+            new_text_cells: new.text_cells,
         },
         old.headers,
         new.headers,
@@ -856,6 +868,8 @@ enum AlignmentContext {
     RowOrder {
         old_rows: Vec<OwnedRecord>,
         new_rows: Vec<OwnedRecord>,
+        old_text_cells: Vec<Vec<bool>>,
+        new_text_cells: Vec<Vec<bool>>,
     },
 }
 
@@ -934,7 +948,9 @@ fn run_diff(
             key_rows,
             ..
         } => (*rows_old, *rows_new, key_rows.len() as u64),
-        AlignmentContext::RowOrder { old_rows, new_rows } => {
+        AlignmentContext::RowOrder {
+            old_rows, new_rows, ..
+        } => {
             let rows_old = old_rows.len() as u64;
             let rows_new = new_rows.len() as u64;
             (rows_old, rows_new, rows_old.min(rows_new))
@@ -950,8 +966,14 @@ fn run_diff(
                         new_record: row.new.record_number,
                         key: Some(row.key.clone()),
                     },
-                    row.old.fields.as_slice(),
-                    row.new.fields.as_slice(),
+                    TypedRecord {
+                        fields: row.old.fields.as_slice(),
+                        text_fields: row.old.text_fields.as_slice(),
+                    },
+                    TypedRecord {
+                        fields: row.new.fields.as_slice(),
+                        text_fields: row.new.text_fields.as_slice(),
+                    },
                 )
             });
             match detect_numeric_columns_with(&intersection.common, rows, args.non_numeric) {
@@ -969,9 +991,18 @@ fn run_diff(
                 }
             }
         }
-        AlignmentContext::RowOrder { old_rows, new_rows } => {
-            let rows = old_rows.iter().zip(new_rows.iter()).enumerate().map(
-                |(idx, (old_row, new_row))| {
+        AlignmentContext::RowOrder {
+            old_rows,
+            new_rows,
+            old_text_cells,
+            new_text_cells,
+        } => {
+            let rows = old_rows
+                .iter()
+                .zip(new_rows.iter())
+                .zip(old_text_cells.iter().zip(new_text_cells.iter()))
+                .enumerate()
+                .map(|(idx, ((old_row, new_row), (old_text, new_text)))| {
                     let record = (idx + 1) as u64;
                     (
                         RowRef {
@@ -979,11 +1010,16 @@ fn run_diff(
                             new_record: record,
                             key: None,
                         },
-                        old_row.as_slice(),
-                        new_row.as_slice(),
+                        TypedRecord {
+                            fields: old_row.as_slice(),
+                            text_fields: old_text.as_slice(),
+                        },
+                        TypedRecord {
+                            fields: new_row.as_slice(),
+                            text_fields: new_text.as_slice(),
+                        },
                     )
-                },
-            );
+                });
             match detect_numeric_columns_with(&intersection.common, rows, args.non_numeric) {
                 Ok(columns) => columns,
                 Err(err) => {
@@ -1055,107 +1091,250 @@ fn run_diff(
         return Ok(render_refusal_with_context(refusal, args, context));
     }
 
-    let mut accumulator = DiffAccumulator::with_default_max();
+    if let AlignmentContext::RowOrder {
+        old_rows, new_rows, ..
+    } = &alignment
+    {
+        let detection = detect_shuffle(&old_headers, &new_headers, old_rows, new_rows);
+        if detection.reordered {
+            let refusal = RefusalPayload::with_default_next(
+                RefusalCode::NeedKey,
+                RefusalKind::NeedKey {
+                    suggested_keys: detection.suggested_keys,
+                },
+                rerun_paths,
+            );
+            let context = RefusalContext {
+                key: alignment_key_columns,
+                dialect_old,
+                dialect_new,
+                alignment: alignment.json_alignment(args.explicit),
+                profile: active_profile.info.clone(),
+                counts: Counts {
+                    rows_old: Some(rows_old),
+                    rows_new: Some(rows_new),
+                    rows_aligned: Some(rows_aligned),
+                    columns_old: Some(count_columns(
+                        &old_headers,
+                        excluded_key_columns,
+                        active_profile.include_scope.as_ref(),
+                    )),
+                    columns_new: Some(count_columns(
+                        &new_headers,
+                        excluded_key_columns,
+                        active_profile.include_scope.as_ref(),
+                    )),
+                    columns_common: Some(intersection.common.len() as u64),
+                    columns_old_only: Some(intersection.old_only.len() as u64),
+                    columns_new_only: Some(intersection.new_only.len() as u64),
+                    numeric_columns: Some(numeric_columns.len() as u64),
+                    numeric_cells_checked: None,
+                    numeric_cells_changed: None,
+                },
+                metrics: Metrics::default(),
+            };
+            return Ok(render_refusal_with_context(refusal, args, context));
+        }
+    }
+
+    let zero = ExactDecimal::parse("0").expect("zero decimal");
+    let mut total_change = zero.clone();
+    let mut max_abs_delta = zero.clone();
+    let mut top = Vec::new();
     let mut tie_breaker = TieBreaker::default();
-    let mut tolerance = ToleranceTracker::new(args.tolerance);
+    let tolerance = args.tolerance_decimal().clone();
     let mut numeric_cells_changed = 0u64;
     let mut exhaustive_details = Vec::new();
     let mut column_change_stats = BTreeMap::new();
+    let mut last_contributing_cell = None;
+    {
+        let mut exact_cells = ExactAccumulator {
+            total_change: &mut total_change,
+            max_abs_delta: &mut max_abs_delta,
+            top: &mut top,
+            numeric_cells_changed: &mut numeric_cells_changed,
+            exhaustive_details: &mut exhaustive_details,
+            column_change_stats: &mut column_change_stats,
+            tolerance: &tolerance,
+            last_contributing_cell: &mut last_contributing_cell,
+        };
 
-    match &alignment {
-        AlignmentContext::Key { key_rows, .. } => {
-            for row in key_rows.iter() {
-                let row_id = RowId::key(row.key.clone());
-                for column in &numeric_columns {
-                    let old_raw = row
-                        .old
-                        .fields
-                        .get(column.old_index)
-                        .map(|v| v.as_slice())
-                        .unwrap_or(b"");
-                    let new_raw = row
-                        .new
-                        .fields
-                        .get(column.new_index)
-                        .map(|v| v.as_slice())
-                        .unwrap_or(b"");
-                    if is_missing_token(old_raw) && is_missing_token(new_raw) {
-                        continue;
-                    }
-                    let (old_val, new_val) = match (parse_numeric(old_raw), parse_numeric(new_raw))
-                    {
-                        (Some(old_val), Some(new_val)) => (old_val, new_val),
-                        _ => continue,
-                    };
-                    let (delta, contribution) = tolerance.apply(old_val, new_val);
-                    let cell_id = CellId::new(row_id.clone(), column.name.clone());
-                    if contribution > 0.0 {
-                        numeric_cells_changed += 1;
-                        record_column_change(&mut column_change_stats, &column.name, delta);
-                        if args.exhaustive && numeric_cells_changed <= args.max_audit_changes {
-                            exhaustive_details.push(ContributionDetail {
-                                id: cell_id.clone(),
-                                old: old_val,
-                                new: new_val,
-                                delta,
-                                contribution,
-                            });
+        match &alignment {
+            AlignmentContext::Key { key_rows, .. } => {
+                for row in key_rows.iter() {
+                    let row_id = RowId::key(row.key.clone());
+                    for column in &numeric_columns {
+                        let old_raw = row
+                            .old
+                            .fields
+                            .get(column.old_index)
+                            .map(|v| v.as_slice())
+                            .unwrap_or(b"");
+                        let new_raw = row
+                            .new
+                            .fields
+                            .get(column.new_index)
+                            .map(|v| v.as_slice())
+                            .unwrap_or(b"");
+                        if is_missing_token(old_raw) && is_missing_token(new_raw) {
+                            continue;
+                        }
+                        if row
+                            .old
+                            .text_fields
+                            .get(column.old_index)
+                            .copied()
+                            .unwrap_or(false)
+                            || row
+                                .new
+                                .text_fields
+                                .get(column.new_index)
+                                .copied()
+                                .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        let cell_id = CellId::new(row_id.clone(), column.name.clone());
+                        let old_val = match parse_numeric(old_raw) {
+                            Ok(Some(value)) => value,
+                            Ok(None) => continue,
+                            Err(_) => {
+                                return Ok(render_refusal(
+                                    numeric_overflow_refusal(
+                                        Some((cell_id, OverflowQuantity::Input)),
+                                        rerun_paths,
+                                    ),
+                                    args,
+                                    alignment_key_columns,
+                                    dialect_old,
+                                    dialect_new,
+                                    &active_profile.info,
+                                ));
+                            }
+                        };
+                        let new_val = match parse_numeric(new_raw) {
+                            Ok(Some(value)) => value,
+                            Ok(None) => continue,
+                            Err(_) => {
+                                return Ok(render_refusal(
+                                    numeric_overflow_refusal(
+                                        Some((cell_id, OverflowQuantity::Input)),
+                                        rerun_paths,
+                                    ),
+                                    args,
+                                    alignment_key_columns,
+                                    dialect_old,
+                                    dialect_new,
+                                    &active_profile.info,
+                                ));
+                            }
+                        };
+                        if let Err(quantity) = exact_cells.observe(
+                            cell_id,
+                            old_val,
+                            new_val,
+                            tie_breaker.next_value(),
+                            args.exhaustive,
+                            args.max_audit_changes,
+                        ) {
+                            return Ok(render_refusal(
+                                numeric_overflow_refusal(Some(quantity), rerun_paths),
+                                args,
+                                alignment_key_columns,
+                                dialect_old,
+                                dialect_new,
+                                &active_profile.info,
+                            ));
                         }
                     }
-                    accumulator.observe(
-                        cell_id,
-                        old_val,
-                        new_val,
-                        delta,
-                        contribution,
-                        tie_breaker.next_value(),
-                    );
                 }
             }
-        }
-        AlignmentContext::RowOrder { old_rows, new_rows } => {
-            for (idx, (old_row, new_row)) in old_rows.iter().zip(new_rows.iter()).enumerate() {
-                let row_id = RowId::row_index(idx + 1);
-                for column in &numeric_columns {
-                    let old_raw = old_row
-                        .get(column.old_index)
-                        .map(|v| v.as_slice())
-                        .unwrap_or(b"");
-                    let new_raw = new_row
-                        .get(column.new_index)
-                        .map(|v| v.as_slice())
-                        .unwrap_or(b"");
-                    if is_missing_token(old_raw) && is_missing_token(new_raw) {
-                        continue;
-                    }
-                    let (old_val, new_val) = match (parse_numeric(old_raw), parse_numeric(new_raw))
-                    {
-                        (Some(old_val), Some(new_val)) => (old_val, new_val),
-                        _ => continue,
-                    };
-                    let (delta, contribution) = tolerance.apply(old_val, new_val);
-                    let cell_id = CellId::new(row_id.clone(), column.name.clone());
-                    if contribution > 0.0 {
-                        numeric_cells_changed += 1;
-                        record_column_change(&mut column_change_stats, &column.name, delta);
-                        if args.exhaustive && numeric_cells_changed <= args.max_audit_changes {
-                            exhaustive_details.push(ContributionDetail {
-                                id: cell_id.clone(),
-                                old: old_val,
-                                new: new_val,
-                                delta,
-                                contribution,
-                            });
+            AlignmentContext::RowOrder {
+                old_rows,
+                new_rows,
+                old_text_cells,
+                new_text_cells,
+            } => {
+                for (idx, (old_row, new_row)) in old_rows.iter().zip(new_rows.iter()).enumerate() {
+                    let row_id = RowId::row_index(idx + 1);
+                    for column in &numeric_columns {
+                        let old_raw = old_row
+                            .get(column.old_index)
+                            .map(|v| v.as_slice())
+                            .unwrap_or(b"");
+                        let new_raw = new_row
+                            .get(column.new_index)
+                            .map(|v| v.as_slice())
+                            .unwrap_or(b"");
+                        if is_missing_token(old_raw) && is_missing_token(new_raw) {
+                            continue;
+                        }
+                        if old_text_cells
+                            .get(idx)
+                            .and_then(|row| row.get(column.old_index))
+                            .copied()
+                            .unwrap_or(false)
+                            || new_text_cells
+                                .get(idx)
+                                .and_then(|row| row.get(column.new_index))
+                                .copied()
+                                .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        let cell_id = CellId::new(row_id.clone(), column.name.clone());
+                        let old_val = match parse_numeric(old_raw) {
+                            Ok(Some(value)) => value,
+                            Ok(None) => continue,
+                            Err(_) => {
+                                return Ok(render_refusal(
+                                    numeric_overflow_refusal(
+                                        Some((cell_id, OverflowQuantity::Input)),
+                                        rerun_paths,
+                                    ),
+                                    args,
+                                    alignment_key_columns,
+                                    dialect_old,
+                                    dialect_new,
+                                    &active_profile.info,
+                                ));
+                            }
+                        };
+                        let new_val = match parse_numeric(new_raw) {
+                            Ok(Some(value)) => value,
+                            Ok(None) => continue,
+                            Err(_) => {
+                                return Ok(render_refusal(
+                                    numeric_overflow_refusal(
+                                        Some((cell_id, OverflowQuantity::Input)),
+                                        rerun_paths,
+                                    ),
+                                    args,
+                                    alignment_key_columns,
+                                    dialect_old,
+                                    dialect_new,
+                                    &active_profile.info,
+                                ));
+                            }
+                        };
+                        if let Err(quantity) = exact_cells.observe(
+                            cell_id,
+                            old_val,
+                            new_val,
+                            tie_breaker.next_value(),
+                            args.exhaustive,
+                            args.max_audit_changes,
+                        ) {
+                            return Ok(render_refusal(
+                                numeric_overflow_refusal(Some(quantity), rerun_paths),
+                                args,
+                                alignment_key_columns,
+                                dialect_old,
+                                dialect_new,
+                                &active_profile.info,
+                            ));
                         }
                     }
-                    accumulator.observe(
-                        cell_id,
-                        old_val,
-                        new_val,
-                        delta,
-                        contribution,
-                        tie_breaker.next_value(),
-                    );
                 }
             }
         }
@@ -1178,15 +1357,29 @@ fn run_diff(
     };
     let audit_changes = numeric_cells_changed.saturating_add(field_audit.changed);
 
-    let mut top = accumulator.top.into_vec();
-    sort_contributors(&mut top);
-    let contributions: Vec<f64> = top.iter().map(|c| c.contribution).collect();
+    top.sort_by(exact_contributor_order);
+    let contributions: Vec<ExactDecimal> = top.iter().map(|c| c.contribution.clone()).collect();
 
-    let top_k_coverage = if accumulator.total_change > 0.0 {
+    let top_k_coverage = if !total_change.is_zero() {
         if args.exhaustive && numeric_cells_changed <= args.max_audit_changes {
-            Some(1.0)
+            Some(total_change.clone())
         } else {
-            Some(contributions.iter().copied().sum::<f64>() / accumulator.total_change)
+            let top_total = contributions
+                .iter()
+                .try_fold(zero.clone(), |sum, value| checked_add(&sum, value));
+            match top_total {
+                Ok(top_total) => Some(top_total),
+                Err(_) => {
+                    return Ok(render_refusal(
+                        numeric_overflow_refusal(None, rerun_paths),
+                        args,
+                        alignment_key_columns,
+                        dialect_old,
+                        dialect_new,
+                        &active_profile.info,
+                    ));
+                }
+            }
         }
     } else {
         None
@@ -1216,28 +1409,27 @@ fn run_diff(
         numeric_cells_changed: Some(numeric_cells_changed),
     };
 
-    let mut metrics = Metrics {
-        total_change: Some(accumulator.total_change),
-        max_abs_delta: Some(accumulator.max_abs_delta),
-        top_k_coverage,
+    let metrics = Metrics {
+        total_change: exact_output(&total_change),
+        max_abs_delta: exact_output(&max_abs_delta),
+        top_k_coverage: top_k_coverage
+            .as_ref()
+            .and_then(|coverage| crate::numeric::exact::ratio_f64(coverage, &total_change).ok()),
     };
 
-    if let AlignmentContext::RowOrder { old_rows, new_rows } = &alignment
-        && accumulator.total_change > 0.0
+    let alignment_label = alignment_key_columns.map(render_key_human);
+
+    // Finite inputs whose difference or sum leaves the f64 range have no verdict (bd-9ss). This
+    // sits after the E_NEED_KEY gate (a reordered row-order file is the likelier cause there) and
+    // before the audit-limit, audit and coverage branches, so none can see a non-finite total.
+    let coverage = match evaluate_coverage(&contributions, &total_change, args.threshold_decimal())
     {
-        let detection = detect_shuffle(&old_headers, &new_headers, old_rows, new_rows);
-        if detection.reordered {
-            let refusal = RefusalPayload::with_default_next(
-                RefusalCode::NeedKey,
-                RefusalKind::NeedKey {
-                    suggested_keys: detection.suggested_keys,
-                },
-                rerun_paths,
-            );
+        Ok(coverage) => coverage,
+        Err(_) => {
+            let refusal = numeric_overflow_refusal(None, rerun_paths);
             let mut counts = counts.clone();
             counts.numeric_cells_checked = None;
             counts.numeric_cells_changed = None;
-            metrics = Metrics::default();
             let context = RefusalContext {
                 key: alignment_key_columns,
                 dialect_old,
@@ -1245,26 +1437,16 @@ fn run_diff(
                 alignment: alignment_mode,
                 profile: active_profile.info.clone(),
                 counts,
-                metrics,
+                metrics: Metrics::default(),
             };
             return Ok(render_refusal_with_context(refusal, args, context));
         }
-    }
-
-    let alignment_label = alignment_key_columns.map(render_key_human);
-
-    // Finite inputs whose difference or sum leaves the f64 range have no verdict (bd-9ss). This
-    // sits after the E_NEED_KEY gate (a reordered row-order file is the likelier cause there) and
-    // before the audit-limit, audit and coverage branches, so none can see a non-finite total.
-    let coverage = evaluate_coverage(&contributions, accumulator.total_change, args.threshold);
-    let overflow = accumulator.overflow.take();
-    if overflow.is_some() || coverage == CoverageDecision::Overflow {
-        // With no overflowing cell on record only the top-k sum overflowed: name its largest cell.
-        let overflow = overflow.or_else(|| {
-            top.first()
-                .map(|cell| (cell.id.clone(), OverflowQuantity::TotalChange))
-        });
-        let refusal = numeric_overflow_refusal(overflow, rerun_paths);
+    };
+    if metrics.total_change.is_none() || metrics.max_abs_delta.is_none() {
+        let refusal = numeric_overflow_refusal(
+            last_contributing_cell.map(|cell| (cell, OverflowQuantity::TotalChange)),
+            rerun_paths,
+        );
         let mut counts = counts.clone();
         counts.numeric_cells_checked = None;
         counts.numeric_cells_changed = None;
@@ -1351,7 +1533,7 @@ fn run_diff(
             .non_numeric
             .as_ref()
             .is_some_and(non_numeric_report_has_change);
-        if accumulator.total_change == 0.0 && field_audit.changed == 0 && !non_numeric_changed {
+        if total_change.is_zero() && field_audit.changed == 0 && !non_numeric_changed {
             return Ok(render_no_real_change(args, ctx, alignment_label.as_deref()));
         }
         sort_contribution_details(&mut exhaustive_details);
@@ -1371,22 +1553,6 @@ fn run_diff(
 
     match coverage {
         // Already refused above. If that ever changes, this still refuses: never a verdict.
-        CoverageDecision::Overflow => {
-            let context = RefusalContext {
-                key: alignment_key_columns,
-                dialect_old,
-                dialect_new,
-                alignment: alignment_mode,
-                profile: active_profile.info.clone(),
-                counts,
-                metrics: Metrics::default(),
-            };
-            Ok(render_refusal_with_context(
-                numeric_overflow_refusal(None, rerun_paths),
-                args,
-                context,
-            ))
-        }
         CoverageDecision::NoChange => {
             let ctx = json_context(
                 args,
@@ -1399,7 +1565,26 @@ fn run_diff(
             );
             Ok(render_no_real_change(args, ctx, alignment_label.as_deref()))
         }
-        CoverageDecision::Diffuse { top_k_coverage } => {
+        CoverageDecision::Diffuse { top_k } => {
+            let top_k_coverage = match crate::numeric::exact::ratio_f64(&top_k, &total_change) {
+                Ok(value) => value,
+                Err(_) => {
+                    let context = RefusalContext {
+                        key: alignment_key_columns,
+                        dialect_old,
+                        dialect_new,
+                        alignment: alignment_mode,
+                        profile: active_profile.info.clone(),
+                        counts,
+                        metrics: Metrics::default(),
+                    };
+                    return Ok(render_refusal_with_context(
+                        numeric_overflow_refusal(None, rerun_paths),
+                        args,
+                        context,
+                    ));
+                }
+            };
             let refusal = RefusalPayload::with_default_next(
                 RefusalCode::Diffuse,
                 RefusalKind::Diffuse {
@@ -1420,8 +1605,49 @@ fn run_diff(
             Ok(render_refusal_with_context(refusal, args, context))
         }
         CoverageDecision::Explainable { cutoff, coverage } => {
-            let details =
-                collect_details(&alignment, &numeric_columns, &top[..cutoff], args.tolerance);
+            let coverage = match crate::numeric::exact::ratio_f64(&coverage, &total_change) {
+                Ok(value) => value,
+                Err(_) => {
+                    let context = RefusalContext {
+                        key: alignment_key_columns,
+                        dialect_old,
+                        dialect_new,
+                        alignment: alignment_mode,
+                        profile: active_profile.info.clone(),
+                        counts,
+                        metrics: Metrics::default(),
+                    };
+                    return Ok(render_refusal_with_context(
+                        numeric_overflow_refusal(None, rerun_paths),
+                        args,
+                        context,
+                    ));
+                }
+            };
+            let details = match collect_details(
+                &alignment,
+                &numeric_columns,
+                &top[..cutoff],
+                args.tolerance_decimal(),
+            ) {
+                Ok(details) => details,
+                Err((cell, quantity)) => {
+                    let context = RefusalContext {
+                        key: alignment_key_columns,
+                        dialect_old,
+                        dialect_new,
+                        alignment: alignment_mode,
+                        profile: active_profile.info.clone(),
+                        counts,
+                        metrics: Metrics::default(),
+                    };
+                    return Ok(render_refusal_with_context(
+                        numeric_overflow_refusal(Some((cell, quantity)), rerun_paths),
+                        args,
+                        context,
+                    ));
+                }
+            };
             let ctx = json_context(
                 args,
                 alignment_mode,
@@ -1456,7 +1682,7 @@ fn read_input_bytes(
     sheet: Option<&str>,
     forced_delimiter: Option<u8>,
     rerun_paths: RerunPaths<'_>,
-) -> Result<Vec<u8>, Box<RefusalPayload>> {
+) -> Result<InputBytes, Box<RefusalPayload>> {
     #[cfg(not(feature = "tabular"))]
     let _ = (sheet, forced_delimiter);
     #[cfg(not(any(feature = "cli", feature = "tabular")))]
@@ -1484,6 +1710,10 @@ fn read_input_bytes(
                     sheet,
                     forced_delimiter.unwrap_or(b','),
                 )
+                .map(|rendered| InputBytes {
+                    bytes: rendered.bytes,
+                    text_cells: rendered.text_cells,
+                })
                 .map_err(|refusal| {
                     if refusal.is_io {
                         return io_refusal(refusal.detail);
@@ -1500,7 +1730,10 @@ fn read_input_bytes(
                     ))
                 });
             }
-            Ok(bytes.to_vec())
+            Ok(InputBytes {
+                bytes: bytes.to_vec(),
+                text_cells: Vec::new(),
+            })
         }
         #[cfg(feature = "cli")]
         InputSource::Path(path) => {
@@ -1513,6 +1746,10 @@ fn read_input_bytes(
                         sheet,
                         forced_delimiter.unwrap_or(b','),
                     )
+                    .map(|rendered| InputBytes {
+                        bytes: rendered.bytes,
+                        text_cells: rendered.text_cells,
+                    })
                     .map_err(|refusal| {
                         if refusal.is_io {
                             return io_refusal(refusal.detail);
@@ -1529,7 +1766,12 @@ fn read_input_bytes(
                         ))
                     });
                 }
-                fs::read(path).map_err(|err| io_refusal(err.to_string()))
+                fs::read(path)
+                    .map(|bytes| InputBytes {
+                        bytes,
+                        text_cells: Vec::new(),
+                    })
+                    .map_err(|err| io_refusal(err.to_string()))
             }
             #[cfg(not(feature = "cli"))]
             {
@@ -1550,14 +1792,14 @@ fn parse_csv(
     rerun_paths: RerunPaths<'_>,
     header_aliases: Option<&HashMap<Vec<u8>, Vec<u8>>>,
 ) -> Result<ParsedCsv, Box<RefusalPayload>> {
-    let bytes = read_input_bytes(source, file_side, sheet, forced_delimiter, rerun_paths)?;
+    let input = read_input_bytes(source, file_side, sheet, forced_delimiter, rerun_paths)?;
 
-    let guarded = guard_input_bytes(&bytes).map_err(|issue| {
+    let guarded = guard_input_bytes(&input.bytes).map_err(|issue| {
         Box::new(RefusalPayload::with_default_next(
             RefusalCode::Encoding,
             RefusalKind::Encoding {
                 file: file_side,
-                issue: map_encoding_issue(&bytes, issue),
+                issue: map_encoding_issue(&input.bytes, issue),
             },
             rerun_paths,
         ))
@@ -1612,6 +1854,7 @@ fn parse_csv(
     let mut record = ByteRecord::new();
     let mut header: Option<Vec<Vec<u8>>> = None;
     let mut records = Vec::new();
+    let mut text_cells = Vec::new();
     let mut data_index: u64 = 0;
     let mut skipped_sep = !skip_sep;
 
@@ -1661,6 +1904,14 @@ fn parse_csv(
                         ))
                     })?;
                 records.push(owned_record(normalized));
+                let mut row_text = input
+                    .text_cells
+                    .get((data_index - 1) as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                row_text.resize(header_len, false);
+                row_text.truncate(header_len);
+                text_cells.push(row_text);
             }
             Ok(false) => break,
             Err(err) => {
@@ -1696,6 +1947,7 @@ fn parse_csv(
         escape,
         headers,
         records,
+        text_cells,
     })
 }
 
@@ -1830,6 +2082,20 @@ fn map_key_join_error(
             },
             paths,
         ),
+        KeyJoinError::NumericParse {
+            record_number,
+            component_index,
+            ..
+        } => RefusalPayload::with_default_next(
+            RefusalCode::NumericOverflow,
+            RefusalKind::NumericOverflow {
+                quantity: OverflowQuantity::Input,
+                column: key_columns.get(component_index).cloned(),
+                key_value: None,
+                record: Some(record_number),
+            },
+            paths,
+        ),
     }
 }
 
@@ -1861,6 +2127,20 @@ fn numeric_overflow_refusal(
 
 fn map_column_error(err: ColumnTypingError<RowRef>, paths: RerunPaths<'_>) -> RefusalPayload {
     match err {
+        ColumnTypingError::NumericParse(detail) => RefusalPayload::with_default_next(
+            RefusalCode::NumericOverflow,
+            RefusalKind::NumericOverflow {
+                quantity: OverflowQuantity::Input,
+                column: Some(detail.column),
+                key_value: detail.row_id.key.clone(),
+                record: detail
+                    .row_id
+                    .key
+                    .is_none()
+                    .then(|| detail.row_id.record_for(detail.side)),
+            },
+            paths,
+        ),
         ColumnTypingError::MixedTypes(detail) => {
             let file = match detail.side {
                 ColumnSide::Old => FileSide::Old,
@@ -2413,7 +2693,13 @@ fn to_human_profile<'a>(profile: &'a ProfileRunInfo) -> Option<HumanProfile<'a>>
 fn mark_contributor(marker: &mut Marker<'_>, id: &CellId) -> (String, String) {
     let row_bytes = match &id.row_id {
         RowId::RowIndex(index) => index.to_string().into_bytes(),
-        RowId::Key(components) => frame_components(components),
+        RowId::Key(components) => {
+            let display_key: Vec<Vec<u8>> = components
+                .iter()
+                .map(|component| display_key_component(component).to_vec())
+                .collect();
+            frame_components(&display_key)
+        }
     };
     let row = marker.mark(Namespace::Row, &row_bytes);
     let column = marker.mark(Namespace::Column, &id.column);
@@ -2698,7 +2984,9 @@ fn build_non_numeric_report(
                 }
             }
         }
-        AlignmentContext::RowOrder { old_rows, new_rows } => {
+        AlignmentContext::RowOrder {
+            old_rows, new_rows, ..
+        } => {
             for (row_index, (old_row, new_row)) in old_rows.iter().zip(new_rows.iter()).enumerate()
             {
                 let row_seq = row_index as u64;
@@ -2804,7 +3092,9 @@ fn build_non_numeric_report(
                 added: membership.new_only_count as u64,
             })
         }
-        AlignmentContext::RowOrder { old_rows, new_rows } => {
+        AlignmentContext::RowOrder {
+            old_rows, new_rows, ..
+        } => {
             let removed = old_rows.len().saturating_sub(new_rows.len()) as u64;
             let added = new_rows.len().saturating_sub(old_rows.len()) as u64;
             (removed > 0 || added > 0).then_some(RowChurn { removed, added })
@@ -3184,6 +3474,13 @@ struct ContributionDetail {
     contribution: f64,
 }
 
+#[derive(Clone)]
+struct ExactContribution {
+    id: CellId,
+    contribution: ExactDecimal,
+    tie_break: u64,
+}
+
 #[derive(Clone, Copy, Default)]
 struct ColumnChangeStats {
     changed_cells: u64,
@@ -3198,6 +3495,92 @@ fn record_column_change(
     let entry = stats.entry(column.to_vec()).or_default();
     entry.changed_cells += 1;
     entry.max_abs_delta = entry.max_abs_delta.max(delta.abs());
+}
+
+fn exact_contributor_order(
+    left: &ExactContribution,
+    right: &ExactContribution,
+) -> std::cmp::Ordering {
+    right
+        .contribution
+        .cmp(&left.contribution)
+        .then_with(|| left.id.cmp(&right.id))
+        .then_with(|| left.tie_break.cmp(&right.tie_break))
+}
+
+fn exact_output(value: &ExactDecimal) -> Option<f64> {
+    crate::numeric::exact::to_output_f64(value).ok()
+}
+
+struct ExactAccumulator<'a> {
+    total_change: &'a mut ExactDecimal,
+    max_abs_delta: &'a mut ExactDecimal,
+    top: &'a mut Vec<ExactContribution>,
+    numeric_cells_changed: &'a mut u64,
+    exhaustive_details: &'a mut Vec<ContributionDetail>,
+    column_change_stats: &'a mut BTreeMap<Vec<u8>, ColumnChangeStats>,
+    tolerance: &'a ExactDecimal,
+    last_contributing_cell: &'a mut Option<CellId>,
+}
+
+impl ExactAccumulator<'_> {
+    fn observe(
+        &mut self,
+        id: CellId,
+        old: ExactDecimal,
+        new: ExactDecimal,
+        tie_break: u64,
+        exhaustive: bool,
+        max_audit_changes: u64,
+    ) -> Result<(), (CellId, OverflowQuantity)> {
+        let delta = new
+            .checked_sub(&old)
+            .map_err(|_| (id.clone(), OverflowQuantity::Delta))?;
+        let abs = abs_diff(&old, &new).map_err(|_| (id.clone(), OverflowQuantity::Delta))?;
+        if abs > *self.max_abs_delta {
+            *self.max_abs_delta = abs.clone();
+        }
+        let zero = ExactDecimal::parse("0").expect("zero decimal");
+        let contribution = if abs <= *self.tolerance { zero } else { abs };
+        let delta_f64 = crate::numeric::exact::to_output_f64(&delta)
+            .map_err(|_| (id.clone(), OverflowQuantity::Delta))?;
+        let contribution_f64 = crate::numeric::exact::to_output_f64(&contribution)
+            .map_err(|_| (id.clone(), OverflowQuantity::Delta))?;
+        *self.total_change = checked_add(self.total_change, &contribution)
+            .map_err(|_| (id.clone(), OverflowQuantity::TotalChange))?;
+        if crate::numeric::exact::to_output_f64(self.total_change).is_err() {
+            return Err((id.clone(), OverflowQuantity::TotalChange));
+        }
+        if contribution.is_zero() {
+            return Ok(());
+        }
+
+        *self.last_contributing_cell = Some(id.clone());
+
+        *self.numeric_cells_changed = self.numeric_cells_changed.saturating_add(1);
+        let old_f64 = crate::numeric::exact::to_output_f64(&old)
+            .map_err(|_| (id.clone(), OverflowQuantity::Delta))?;
+        let new_f64 = crate::numeric::exact::to_output_f64(&new)
+            .map_err(|_| (id.clone(), OverflowQuantity::Delta))?;
+        record_column_change(self.column_change_stats, &id.column, delta_f64);
+        if exhaustive && *self.numeric_cells_changed <= max_audit_changes {
+            self.exhaustive_details.push(ContributionDetail {
+                id: id.clone(),
+                old: old_f64,
+                new: new_f64,
+                delta: delta_f64,
+                contribution: contribution_f64,
+            });
+        }
+        self.top.push(ExactContribution {
+            id,
+            contribution,
+            tie_break,
+        });
+        self.top.sort_by(exact_contributor_order);
+        self.top.truncate(crate::diff::heap::MAX_CONTRIBUTORS);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Default)]
@@ -3300,7 +3683,9 @@ fn collect_field_changes(
                 }
             }
         }
-        AlignmentContext::RowOrder { old_rows, new_rows } => {
+        AlignmentContext::RowOrder {
+            old_rows, new_rows, ..
+        } => {
             for (idx, (old_row, new_row)) in old_rows.iter().zip(new_rows.iter()).enumerate() {
                 let row_id = RowId::row_index(idx + 1);
                 for column in columns {
@@ -3374,7 +3759,9 @@ fn scan_numeric_nullity(
                 }
             }
         }
-        AlignmentContext::RowOrder { old_rows, new_rows } => {
+        AlignmentContext::RowOrder {
+            old_rows, new_rows, ..
+        } => {
             for (idx, (old_row, new_row)) in old_rows.iter().zip(new_rows.iter()).enumerate() {
                 let row_id = RowId::row_index(idx + 1);
                 for (index, column) in numeric_columns.iter().enumerate() {
@@ -3399,11 +3786,10 @@ fn scan_numeric_nullity(
 fn collect_details(
     alignment: &AlignmentContext,
     columns: &[crate::numeric::columns::CommonColumn],
-    top: &[crate::diff::heap::Contributor<CellId>],
-    tolerance: f64,
-) -> Vec<ContributionDetail> {
+    top: &[ExactContribution],
+    tolerance: &ExactDecimal,
+) -> Result<Vec<ContributionDetail>, (CellId, OverflowQuantity)> {
     let mut details: Vec<Option<ContributionDetail>> = vec![None; top.len()];
-    let mut tracker = ToleranceTracker::new(tolerance);
 
     match alignment {
         AlignmentContext::Key { key_rows, .. } => {
@@ -3425,13 +3811,39 @@ fn collect_details(
                     if is_missing_token(old_raw) && is_missing_token(new_raw) {
                         continue;
                     }
-                    let (old_val, new_val) = match (parse_numeric(old_raw), parse_numeric(new_raw))
-                    {
-                        (Some(old_val), Some(new_val)) => (old_val, new_val),
-                        _ => continue,
+                    let old_val = match parse_numeric(old_raw) {
+                        Ok(Some(value)) => value,
+                        Ok(None) => continue,
+                        Err(_) => {
+                            return Err((
+                                CellId::new(row_id.clone(), column.name.clone()),
+                                OverflowQuantity::Input,
+                            ));
+                        }
                     };
-                    let (delta, contribution) = tracker.apply(old_val, new_val);
-                    if contribution == 0.0 {
+                    let new_val = match parse_numeric(new_raw) {
+                        Ok(Some(value)) => value,
+                        Ok(None) => continue,
+                        Err(_) => {
+                            return Err((
+                                CellId::new(row_id.clone(), column.name.clone()),
+                                OverflowQuantity::Input,
+                            ));
+                        }
+                    };
+                    let delta = new_val.checked_sub(&old_val).map_err(|_| {
+                        (
+                            CellId::new(row_id.clone(), column.name.clone()),
+                            OverflowQuantity::Delta,
+                        )
+                    })?;
+                    let contribution = abs_diff(&old_val, &new_val).map_err(|_| {
+                        (
+                            CellId::new(row_id.clone(), column.name.clone()),
+                            OverflowQuantity::Delta,
+                        )
+                    })?;
+                    if contribution <= *tolerance {
                         continue;
                     }
                     let cell_id = CellId::new(row_id.clone(), column.name.clone());
@@ -3439,10 +3851,16 @@ fn collect_details(
                         if top_item.id == cell_id {
                             details[idx] = Some(ContributionDetail {
                                 id: cell_id.clone(),
-                                old: old_val,
-                                new: new_val,
-                                delta,
-                                contribution,
+                                old: crate::numeric::exact::to_output_f64(&old_val)
+                                    .map_err(|_| (cell_id.clone(), OverflowQuantity::Delta))?,
+                                new: crate::numeric::exact::to_output_f64(&new_val)
+                                    .map_err(|_| (cell_id.clone(), OverflowQuantity::Delta))?,
+                                delta: crate::numeric::exact::to_output_f64(&delta)
+                                    .map_err(|_| (cell_id.clone(), OverflowQuantity::Delta))?,
+                                contribution: crate::numeric::exact::to_output_f64(&contribution)
+                                    .map_err(|_| {
+                                    (cell_id.clone(), OverflowQuantity::Delta)
+                                })?,
                             });
                         }
                     }
@@ -3466,13 +3884,39 @@ fn collect_details(
                     if is_missing_token(old_raw) && is_missing_token(new_raw) {
                         continue;
                     }
-                    let (old_val, new_val) = match (parse_numeric(old_raw), parse_numeric(new_raw))
-                    {
-                        (Some(old_val), Some(new_val)) => (old_val, new_val),
-                        _ => continue,
+                    let old_val = match parse_numeric(old_raw) {
+                        Ok(Some(value)) => value,
+                        Ok(None) => continue,
+                        Err(_) => {
+                            return Err((
+                                CellId::new(row_id.clone(), column.name.clone()),
+                                OverflowQuantity::Input,
+                            ));
+                        }
                     };
-                    let (delta, contribution) = tracker.apply(old_val, new_val);
-                    if contribution == 0.0 {
+                    let new_val = match parse_numeric(new_raw) {
+                        Ok(Some(value)) => value,
+                        Ok(None) => continue,
+                        Err(_) => {
+                            return Err((
+                                CellId::new(row_id.clone(), column.name.clone()),
+                                OverflowQuantity::Input,
+                            ));
+                        }
+                    };
+                    let delta = new_val.checked_sub(&old_val).map_err(|_| {
+                        (
+                            CellId::new(row_id.clone(), column.name.clone()),
+                            OverflowQuantity::Delta,
+                        )
+                    })?;
+                    let contribution = abs_diff(&old_val, &new_val).map_err(|_| {
+                        (
+                            CellId::new(row_id.clone(), column.name.clone()),
+                            OverflowQuantity::Delta,
+                        )
+                    })?;
+                    if contribution <= *tolerance {
                         continue;
                     }
                     let cell_id = CellId::new(row_id.clone(), column.name.clone());
@@ -3480,10 +3924,16 @@ fn collect_details(
                         if top_item.id == cell_id {
                             details[idx] = Some(ContributionDetail {
                                 id: cell_id.clone(),
-                                old: old_val,
-                                new: new_val,
-                                delta,
-                                contribution,
+                                old: crate::numeric::exact::to_output_f64(&old_val)
+                                    .map_err(|_| (cell_id.clone(), OverflowQuantity::Delta))?,
+                                new: crate::numeric::exact::to_output_f64(&new_val)
+                                    .map_err(|_| (cell_id.clone(), OverflowQuantity::Delta))?,
+                                delta: crate::numeric::exact::to_output_f64(&delta)
+                                    .map_err(|_| (cell_id.clone(), OverflowQuantity::Delta))?,
+                                contribution: crate::numeric::exact::to_output_f64(&contribution)
+                                    .map_err(|_| {
+                                    (cell_id.clone(), OverflowQuantity::Delta)
+                                })?,
                             });
                         }
                     }
@@ -3492,7 +3942,7 @@ fn collect_details(
         }
     }
 
-    details.into_iter().flatten().collect()
+    Ok(details.into_iter().flatten().collect())
 }
 
 impl RefusalPayload {

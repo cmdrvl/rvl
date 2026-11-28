@@ -13,7 +13,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cmdrvl_core::exact_decimal::{DecimalError, ExactDecimal};
+
+use crate::format::key::string_key_component;
 use crate::normalize::trim::ascii_trim;
+use crate::numeric::parse::parse_numeric;
 
 pub type OwnedRecord = Vec<Vec<u8>>;
 /// An exact, ordered tuple of ASCII-trimmed key component values.
@@ -26,6 +30,7 @@ pub type KeyValue = Arc<[Vec<u8>]>;
 pub struct KeyEntry {
     pub record_number: u64,
     pub fields: OwnedRecord,
+    pub text_fields: Vec<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +72,11 @@ pub enum KeyJoinError {
         missing_samples: Vec<KeyValue>,
         extra_samples: Vec<KeyValue>,
     },
+    NumericParse {
+        record_number: u64,
+        component_index: usize,
+        error: DecimalError,
+    },
 }
 
 /// Build a key-tuple map from normalized data records.
@@ -77,9 +87,22 @@ pub fn build_key_map<I>(records: I, key_indices: &[usize]) -> Result<KeyMap, Key
 where
     I: IntoIterator<Item = (u64, OwnedRecord)>,
 {
+    build_key_map_with_text(
+        records
+            .into_iter()
+            .map(|(record_number, record)| (record_number, record, Vec::new())),
+        key_indices,
+    )
+}
+
+/// Build a key map while preserving which cells originated as text in a typed container.
+pub fn build_key_map_with_text<I>(records: I, key_indices: &[usize]) -> Result<KeyMap, KeyJoinError>
+where
+    I: IntoIterator<Item = (u64, OwnedRecord, Vec<bool>)>,
+{
     debug_assert!(!key_indices.is_empty());
     let mut entries: HashMap<KeyValue, KeyEntry> = HashMap::new();
-    for (record_number, record) in records.into_iter() {
+    for (record_number, record, text_fields) in records.into_iter() {
         if is_blank_owned_record(&record) {
             continue;
         }
@@ -96,7 +119,28 @@ where
                     component_index,
                 });
             }
-            key.push(component.to_vec());
+            let canonical = if text_fields.get(field_index).copied().unwrap_or(false) {
+                if std::str::from_utf8(component)
+                    .ok()
+                    .is_some_and(|text| ExactDecimal::parse(text).is_ok())
+                {
+                    string_key_component(component)
+                } else {
+                    component.to_vec()
+                }
+            } else {
+                parse_numeric(component)
+                    .map_err(|error| KeyJoinError::NumericParse {
+                        record_number,
+                        component_index,
+                        error,
+                    })?
+                    .map_or_else(
+                        || component.to_vec(),
+                        |value| value.to_key_string().into_bytes(),
+                    )
+            };
+            key.push(canonical);
         }
         let key: KeyValue = key.into();
         if let Some(existing) = entries.get(&key) {
@@ -111,6 +155,7 @@ where
             KeyEntry {
                 record_number,
                 fields: record,
+                text_fields,
             },
         );
     }

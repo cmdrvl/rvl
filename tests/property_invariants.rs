@@ -612,9 +612,9 @@ fn tolerance_boundary_is_inclusive_and_spelling_does_not_matter() {
 
 /// A missing token (`NaN` is one), a non-finite spelling, or an overflowing literal beside
 /// ordinary numbers: never a panic or an unmatched exit code, never `null`-or-number confusion in
-/// the verdict, and never NO_REAL_CHANGE while a pair of finite numbers differs. A non-finite
-/// spelling against a number is a refusal. Magnitudes whose difference or sum overflows f64 are
-/// the subject of the next-but-one property in this section (bd-9ss).
+/// the verdict, and never NO_REAL_CHANGE while a pair of finite numbers differs. Text spellings
+/// that are not numeric remain mixed types; exponent-form numbers are now exact numeric inputs and
+/// receive the typed output refusal when their legacy output fields cannot represent them.
 #[test]
 fn nan_and_non_finite_tokens_refuse_or_are_missing_never_a_false_no_change() {
     const SEED: u64 = 0xB001;
@@ -698,6 +698,13 @@ fn nan_and_non_finite_tokens_refuse_or_are_missing_never_a_false_no_change() {
             // Both sides missing: the pair is skipped. One side missing: refusal.
             0 if side == 2 => assert_eq!(value["outcome"], "REAL_CHANGE", "{context}\n{value}"),
             0 => assert_eq!(code, "E_MISSINGNESS", "{context}\n{value}"),
+            1 if token.contains('e') || token.contains('E') => {
+                let outcome = value["outcome"].as_str().unwrap_or("");
+                assert!(
+                    outcome == "REAL_CHANGE" || code == "E_NUMERIC_OVERFLOW",
+                    "{context}\n{value}"
+                );
+            }
             1 => assert_eq!(code, "E_MIXED_TYPES", "{context}\n{value}"),
             _ => {
                 let outcome = value["outcome"].as_str().unwrap_or("");

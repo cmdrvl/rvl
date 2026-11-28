@@ -10,6 +10,7 @@
 use crate::orchestrator;
 use crate::output::json::ColumnChange;
 use crate::redaction::RedactionKey;
+use cmdrvl_core::exact_decimal::ExactDecimal;
 #[cfg(feature = "cli")]
 use std::path::PathBuf;
 
@@ -40,6 +41,8 @@ pub struct CompareOptions {
     pub key_mode: KeyMode,
     pub threshold: f64,
     pub tolerance: f64,
+    pub(crate) threshold_exact: ExactDecimal,
+    pub(crate) tolerance_exact: ExactDecimal,
     pub delimiter: Option<u8>,
     pub exhaustive: bool,
     pub audit_fields: bool,
@@ -82,6 +85,8 @@ impl Default for CompareOptions {
             key_mode: KeyMode::Exact,
             threshold: 0.95,
             tolerance: 1e-9,
+            threshold_exact: ExactDecimal::parse("0.95").expect("default threshold"),
+            tolerance_exact: ExactDecimal::parse("0.000000001").expect("default tolerance"),
             delimiter: None,
             exhaustive: false,
             audit_fields: false,
@@ -131,6 +136,14 @@ impl CompareOptions {
             None
         }
     }
+
+    pub(crate) fn threshold_decimal(&self) -> &ExactDecimal {
+        &self.threshold_exact
+    }
+
+    pub(crate) fn tolerance_decimal(&self) -> &ExactDecimal {
+        &self.tolerance_exact
+    }
 }
 
 #[cfg(feature = "cli")]
@@ -150,6 +163,8 @@ impl CompareOptions {
             },
             threshold: args.threshold,
             tolerance: args.tolerance,
+            threshold_exact: crate::cli::args::exact_cli_decimal("--threshold", args.threshold),
+            tolerance_exact: crate::cli::args::exact_cli_decimal("--tolerance", args.tolerance),
             delimiter: args.delimiter,
             exhaustive: args.exhaustive,
             audit_fields: args.audit_fields,

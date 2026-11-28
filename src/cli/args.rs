@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use cmdrvl_core::exact_decimal::ExactDecimal;
 
 use super::delimiter::parse_delimiter_arg;
 
@@ -371,6 +372,31 @@ impl Args {
     }
 }
 
+/// Recover the original decimal token for the CLI verdict path. The public `f64` field remains
+/// for API compatibility and output compatibility; this private CLI-only read avoids using that
+/// rounded value for equality, tolerance or coverage decisions.
+pub(crate) fn exact_cli_decimal(name: &str, fallback: f64) -> ExactDecimal {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    for (index, arg) in args.iter().enumerate() {
+        let text = arg.to_string_lossy();
+        if let Some(value) = text.strip_prefix(&format!("{name}="))
+            && let Ok(parsed) = ExactDecimal::parse(value)
+        {
+            return parsed;
+        }
+        if text == name
+            && let Some(value) = args.get(index + 1).and_then(|arg| arg.to_str())
+            && let Ok(parsed) = ExactDecimal::parse(value)
+        {
+            return parsed;
+        }
+    }
+    ExactDecimal::parse(&fallback.to_string()).unwrap_or_else(|_| {
+        // The clap parser has already rejected non-finite and invalid fallback values.
+        ExactDecimal::parse("0").expect("zero decimal")
+    })
+}
+
 /// NO_COLOR (any non-empty value) or TERM=dumb means no ANSI styling.
 pub(crate) fn color_disabled_by_env(
     no_color: Option<&std::ffi::OsStr>,
@@ -380,16 +406,23 @@ pub(crate) fn color_disabled_by_env(
 }
 
 fn parse_threshold(raw: &str) -> Result<f64, String> {
+    let exact = ExactDecimal::parse(raw)
+        .map_err(|_| "threshold must be a bounded decimal number".to_string())?;
     let value = parse_finite(raw, "threshold")?;
-    if value <= 0.0 || value > 1.0 {
+    let zero = ExactDecimal::parse("0").expect("zero decimal");
+    let one = ExactDecimal::parse("1").expect("one decimal");
+    if exact <= zero || exact > one {
         return Err("threshold must be 0 < x <= 1".to_string());
     }
     Ok(value)
 }
 
 fn parse_tolerance(raw: &str) -> Result<f64, String> {
+    let exact = ExactDecimal::parse(raw)
+        .map_err(|_| "tolerance must be a bounded decimal number".to_string())?;
     let value = parse_finite(raw, "tolerance")?;
-    if value < 0.0 {
+    let zero = ExactDecimal::parse("0").expect("zero decimal");
+    if exact < zero {
         return Err("tolerance must be >= 0".to_string());
     }
     Ok(value)
@@ -421,7 +454,7 @@ fn parse_max_audit_changes(raw: &str) -> Result<u64, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Args;
+    use super::{Args, parse_threshold, parse_tolerance};
 
     #[test]
     fn parse_accepts_profile_flags_without_clap_conflict() {
@@ -443,5 +476,15 @@ mod tests {
             Some("draft.yaml".to_string())
         );
         assert_eq!(args.profile_id.as_deref(), Some("csv.demo.v0"));
+    }
+
+    #[test]
+    fn exact_bounds_accept_finite_subnormal_decimal_tokens() {
+        assert_eq!(parse_threshold("1e-400").expect("positive threshold"), 0.0);
+        assert_eq!(
+            parse_tolerance("1e-400").expect("nonnegative tolerance"),
+            0.0
+        );
+        assert!(parse_threshold("1e-4000").is_err());
     }
 }

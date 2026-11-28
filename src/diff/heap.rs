@@ -32,6 +32,8 @@ impl<T> Contributor<T> {
 /// Which computed quantity left the f64 range although both input values were finite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverflowQuantity {
+    /// A numeric input token exceeded the bounded exact-decimal contract.
+    Input,
     /// `new - old` for one cell.
     Delta,
     /// The running sum of contributions.
@@ -41,6 +43,7 @@ pub enum OverflowQuantity {
 impl OverflowQuantity {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Input => "input",
             Self::Delta => "delta",
             Self::TotalChange => "total_change",
         }

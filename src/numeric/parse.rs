@@ -7,14 +7,16 @@
 //! - Accounting parentheses to force negative (e.g., `(123.45)` or `($1,234.56)`).
 
 use crate::normalize::trim::ascii_trim;
+use cmdrvl_core::exact_decimal::{DecimalError, ExactDecimal};
 
 /// Parse a numeric token according to v0 rules.
 ///
-/// Returns `Some(f64)` if the value is valid and finite; otherwise `None`.
-pub fn parse_numeric(input: &[u8]) -> Option<f64> {
+/// Returns an exact decimal for a valid token, `Ok(None)` for a non-numeric token, and a typed
+/// error when the token is numeric but outside the shared exact-decimal bounds.
+pub fn parse_numeric(input: &[u8]) -> Result<Option<ExactDecimal>, DecimalError> {
     let trimmed = ascii_trim(input);
     if trimmed.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let mut token = trimmed;
@@ -25,20 +27,19 @@ pub fn parse_numeric(input: &[u8]) -> Option<f64> {
     }
 
     if token.is_empty() {
-        return None;
+        return Ok(None);
     }
 
-    let (sign, rest) = parse_prefix(token)?;
-    let mut value = parse_number_core(rest)?;
-    value *= sign;
-    if force_negative {
-        value = -value.abs();
-    }
-    Some(value)
+    let (negative, rest) = match parse_prefix(token) {
+        Some(prefix) => prefix,
+        None => return Ok(None),
+    };
+    let value = parse_number_core(rest, negative || force_negative)?;
+    Ok(value)
 }
 
-fn parse_prefix(token: &[u8]) -> Option<(f64, &[u8])> {
-    let mut sign = 1.0;
+fn parse_prefix(token: &[u8]) -> Option<(bool, &[u8])> {
+    let mut negative = false;
     let mut seen_sign = false;
     let mut seen_dollar = false;
     let mut idx = 0;
@@ -46,7 +47,7 @@ fn parse_prefix(token: &[u8]) -> Option<(f64, &[u8])> {
     while idx < token.len() {
         match token[idx] {
             b'+' | b'-' if !seen_sign => {
-                sign = if token[idx] == b'-' { -1.0 } else { 1.0 };
+                negative = token[idx] == b'-';
                 seen_sign = true;
                 idx += 1;
             }
@@ -68,12 +69,12 @@ fn parse_prefix(token: &[u8]) -> Option<(f64, &[u8])> {
     if rest.contains(&b'$') {
         return None;
     }
-    Some((sign, rest))
+    Some((negative, rest))
 }
 
-fn parse_number_core(token: &[u8]) -> Option<f64> {
+fn parse_number_core(token: &[u8], negative: bool) -> Result<Option<ExactDecimal>, DecimalError> {
     if token.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let mut exp_index = None;
@@ -90,20 +91,20 @@ fn parse_number_core(token: &[u8]) -> Option<f64> {
     };
 
     if mantissa.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     if let Some(exp) = exponent {
         if exp.len() < 2 {
-            return None;
+            return Ok(None);
         }
         if exp.contains(&b',') {
-            return None;
+            return Ok(None);
         }
     }
 
     if !validate_commas(mantissa) {
-        return None;
+        return Ok(None);
     }
 
     let mut normalized = Vec::with_capacity(token.len());
@@ -116,11 +117,18 @@ fn parse_number_core(token: &[u8]) -> Option<f64> {
         normalized.extend_from_slice(exp);
     }
 
-    let parsed = std::str::from_utf8(&normalized).ok()?.parse::<f64>().ok()?;
-    if !parsed.is_finite() {
-        return None;
+    if negative {
+        normalized.insert(0, b'-');
     }
-    Some(parsed)
+    let token = match std::str::from_utf8(&normalized) {
+        Ok(token) => token,
+        Err(_) => return Ok(None),
+    };
+    match ExactDecimal::parse(token) {
+        Ok(value) => Ok(Some(value)),
+        Err(DecimalError::InvalidToken) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn validate_commas(mantissa: &[u8]) -> bool {
@@ -179,70 +187,84 @@ fn has_digit(slice: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    fn parsed(input: &[u8]) -> ExactDecimal {
+        parse_numeric(input)
+            .expect("well-formed numeric")
+            .expect("numeric value")
+    }
+
     #[test]
     fn parses_plain_numbers() {
-        assert_eq!(parse_numeric(b"123"), Some(123.0));
-        assert_eq!(parse_numeric(b"-123"), Some(-123.0));
-        assert_eq!(parse_numeric(b"+123"), Some(123.0));
-        assert_eq!(parse_numeric(b"123.45"), Some(123.45));
-        assert_eq!(parse_numeric(b"-123.45"), Some(-123.45));
-        assert_eq!(parse_numeric(b"1e6"), Some(1e6));
-        assert_eq!(parse_numeric(b"-1.2E-3"), Some(-1.2e-3));
+        assert_eq!(parsed(b"123").to_key_string(), "123");
+        assert_eq!(parsed(b"-123").to_key_string(), "-123");
+        assert_eq!(parsed(b"+123").to_key_string(), "123");
+        assert_eq!(parsed(b"123.45").to_key_string(), "123.45");
+        assert_eq!(parsed(b"-123.45").to_key_string(), "-123.45");
+        assert_eq!(parsed(b"1e6").to_key_string(), "1000000");
+        assert_eq!(parsed(b"-1.2E-3").to_key_string(), "-0.0012");
     }
 
     #[test]
     fn parses_thousands_separators() {
-        assert_eq!(parse_numeric(b"1,234"), Some(1234.0));
-        assert_eq!(parse_numeric(b"-1,234"), Some(-1234.0));
-        assert_eq!(parse_numeric(b"+1,234"), Some(1234.0));
-        assert_eq!(parse_numeric(b"1,234,567.89"), Some(1234567.89));
-        assert_eq!(parse_numeric(b"-1,234,567.89"), Some(-1234567.89));
+        assert_eq!(parsed(b"1,234").to_key_string(), "1234");
+        assert_eq!(parsed(b"-1,234").to_key_string(), "-1234");
+        assert_eq!(parsed(b"+1,234").to_key_string(), "1234");
+        assert_eq!(parsed(b"1,234,567.89").to_key_string(), "1234567.89");
+        assert_eq!(parsed(b"-1,234,567.89").to_key_string(), "-1234567.89");
     }
 
     #[test]
     fn parses_currency_prefix() {
-        assert_eq!(parse_numeric(b"$123.45"), Some(123.45));
-        assert_eq!(parse_numeric(b"$1,234.56"), Some(1234.56));
-        assert_eq!(parse_numeric(b"-$1,234.56"), Some(-1234.56));
-        assert_eq!(parse_numeric(b"$-1,234.56"), Some(-1234.56));
-        assert_eq!(parse_numeric(b"+$1,234.56"), Some(1234.56));
-        assert_eq!(parse_numeric(b"$+1,234.56"), Some(1234.56));
+        assert_eq!(parsed(b"$123.45").to_key_string(), "123.45");
+        assert_eq!(parsed(b"$1,234.56").to_key_string(), "1234.56");
+        assert_eq!(parsed(b"-$1,234.56").to_key_string(), "-1234.56");
+        assert_eq!(parsed(b"$-1,234.56").to_key_string(), "-1234.56");
+        assert_eq!(parsed(b"+$1,234.56").to_key_string(), "1234.56");
+        assert_eq!(parsed(b"$+1,234.56").to_key_string(), "1234.56");
     }
 
     #[test]
     fn parses_accounting_parentheses() {
-        assert_eq!(parse_numeric(b"(123.45)"), Some(-123.45));
-        assert_eq!(parse_numeric(b"(1,234.56)"), Some(-1234.56));
-        assert_eq!(parse_numeric(b"($1,234.56)"), Some(-1234.56));
-        assert_eq!(parse_numeric(b"($-1,234.56)"), Some(-1234.56));
+        assert_eq!(parsed(b"(123.45)").to_key_string(), "-123.45");
+        assert_eq!(parsed(b"(1,234.56)").to_key_string(), "-1234.56");
+        assert_eq!(parsed(b"($1,234.56)").to_key_string(), "-1234.56");
+        assert_eq!(parsed(b"($-1,234.56)").to_key_string(), "-1234.56");
     }
 
     #[test]
     fn rejects_invalid_commas() {
-        assert_eq!(parse_numeric(b"12,34"), None);
-        assert_eq!(parse_numeric(b"1,23,456"), None);
-        assert_eq!(parse_numeric(b"1,234,56.78"), None);
-        assert_eq!(parse_numeric(b",123"), None);
-        assert_eq!(parse_numeric(b"123,"), None);
+        for input in [
+            b"12,34".as_slice(),
+            b"1,23,456",
+            b"1,234,56.78",
+            b",123",
+            b"123,",
+        ] {
+            assert_eq!(parse_numeric(input).expect("invalid format"), None);
+        }
     }
 
     #[test]
     fn rejects_invalid_tokens() {
-        assert_eq!(parse_numeric(b""), None);
-        assert_eq!(parse_numeric(b"$"), None);
-        assert_eq!(parse_numeric(b"sep=,"), None);
-        assert_eq!(parse_numeric(b"1,234.5.6"), None);
-        assert_eq!(parse_numeric(b"+$-1"), None);
-        assert_eq!(parse_numeric(b"--1"), None);
-        assert_eq!(parse_numeric(b"NaN"), None);
-        assert_eq!(parse_numeric(b"inf"), None);
-        assert_eq!(parse_numeric(b"+inf"), None);
-        assert_eq!(parse_numeric(b"-inf"), None);
+        for input in [
+            b"".as_slice(),
+            b"$",
+            b"sep=,",
+            b"1,234.5.6",
+            b"+$-1",
+            b"--1",
+            b"NaN",
+            b"inf",
+            b"+inf",
+            b"-inf",
+        ] {
+            assert_eq!(parse_numeric(input).expect("invalid token"), None);
+        }
     }
 
     #[test]
     fn trims_ascii_whitespace() {
-        assert_eq!(parse_numeric(b"  123  "), Some(123.0));
-        assert_eq!(parse_numeric(b"\t$1,234.00\t"), Some(1234.0));
+        assert_eq!(parsed(b"  123  ").to_key_string(), "123");
+        assert_eq!(parsed(b"\t$1,234.00\t").to_key_string(), "1234");
     }
 }
