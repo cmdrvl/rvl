@@ -6,7 +6,7 @@ Codex-specific reminders:
 
 - Use `apply_patch` for manual edits.
 - Prefer `rg` for discovery and `ast-grep` when Rust syntax structure matters.
-- Do not touch files outside `/Users/zac/Source/cmdrvl/rvl` unless the user explicitly changes the scope.
+- Do not touch files outside `[workspace]/rvl` unless the user explicitly changes the scope.
 - Do not bump `Cargo.toml` or cut a release unless the operator or orchestrator explicitly asks.
 - For CRV1 work, report the registry hash contract and final handoff blocks exactly when requested.
 
