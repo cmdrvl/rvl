@@ -220,6 +220,8 @@ Only columns present in **both** files are compared. Only numeric columns are di
 
 Absolute noise floor applied per-cell. If `abs(new - old) <= tolerance`, the delta is treated as zero (no contribution). The comparison uses exact decimal arithmetic; the original CLI token controls the tolerance, so a value such as `1.1000000000000000001` is not rounded to binary `f64` before the verdict. Default: `1e-9`. There is no relative/percentage tolerance in v0.
 
+Decimal values in reports, human output, capsules and witness parameters use the deterministic normalized exact form. The coverage, share and cumulative-share ratios remain bounded display-only `f64` values; they do not decide the verdict or round any echoed decimal.
+
 `max_abs_delta` in the output tracks the largest raw delta observed (before zeroing) for transparency.
 
 ### Threshold and Coverage
@@ -232,7 +234,7 @@ Absolute noise floor applied per-cell. If `abs(new - old) <= tolerance`, the del
 
 If the top 25 contributors can't reach the threshold, rvl refuses with `E_DIFFUSE` rather than printing an incomplete explanation. Lower the threshold explicitly if needed: `--threshold 0.80`.
 
-**No verdict on overflow.** Two finite numbers can differ by more than a 64-bit float can hold (`1e308` against `-1e308`), and finite differences can add up past that range. rvl then refuses with `E_NUMERIC_OVERFLOW` (exit 2) in every mode. It names the column and key of the first cell where this happened (redacted unless `--explicit`). Express both files in a larger unit (the same factor in both), or scope columns with `--profile`, and rerun. Releases up to 0.9.1 reported `NO REAL CHANGE` for such inputs.
+**Exact answers beyond f64.** Two finite numbers can differ by more than a 64-bit float can hold (`1e308` against `-1e308`), and finite differences can add up past that range. rvl still answers from exact decimal arithmetic and prints the normalized exact values; it does not return `E_NUMERIC_OVERFLOW` merely because a report field cannot fit in `f64`. `E_NUMERIC_OVERFLOW` is reserved for the bounded exact-decimal input or arithmetic contract (for example, an exponent, coefficient, or scale beyond the core limit), and is redacted unless `--explicit`.
 
 ### Contributor Ranking
 

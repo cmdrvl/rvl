@@ -144,6 +144,61 @@ pub fn render_refusal_header(ctx: &RefusalHeader<'_>) -> Vec<String> {
     lines
 }
 
+pub(crate) fn render_real_no_real_header_exact(
+    ctx: &HumanHeader<'_>,
+    tolerance: &str,
+) -> Vec<String> {
+    let mut lines = vec![
+        format!("Compared: {} -> {}", ctx.old_name, ctx.new_name),
+        format!("Alignment: {}", ctx.alignment.render()),
+    ];
+    if let Some(profile) = ctx.profile {
+        lines.push(format!("Profile: {}", profile.render()));
+    }
+    lines.extend([
+        format!(
+            "Columns: common={} old_only={} new_only={}",
+            format_count(ctx.columns.common),
+            format_count(ctx.columns.old_only),
+            format_count(ctx.columns.new_only)
+        ),
+        format!(
+            "Checked: {} rows, {} numeric columns ({} cells)",
+            format_count(ctx.checked.rows),
+            format_count(ctx.checked.numeric_columns),
+            format_count(ctx.checked.cells)
+        ),
+        format!("Dialect(old): {}", render_dialect(ctx.dialect_old)),
+        format!("Dialect(new): {}", render_dialect(ctx.dialect_new)),
+        "Ranking: abs(delta) (unscaled)".to_string(),
+        format!(
+            "Settings: threshold={} tolerance={}",
+            format_percent_one_decimal(ctx.settings.threshold),
+            tolerance
+        ),
+    ]);
+    lines
+}
+
+pub(crate) fn render_refusal_header_exact(ctx: &RefusalHeader<'_>, tolerance: &str) -> Vec<String> {
+    let mut lines = Vec::with_capacity(5);
+    lines.push(format!("Compared: {} -> {}", ctx.old_name, ctx.new_name));
+    lines.push(format!("Alignment: {}", ctx.alignment.render()));
+    if let Some(profile) = ctx.profile {
+        lines.push(format!("Profile: {}", profile.render()));
+    }
+    if let (Some(old), Some(new)) = (ctx.dialect_old, ctx.dialect_new) {
+        lines.push(format!("Dialect(old): {}", render_dialect(old)));
+        lines.push(format!("Dialect(new): {}", render_dialect(new)));
+    }
+    lines.push(format!(
+        "Settings: threshold={} tolerance={}",
+        format_percent_one_decimal(ctx.settings.threshold),
+        tolerance
+    ));
+    lines
+}
+
 fn format_count(value: u64) -> String {
     match i64::try_from(value) {
         Ok(v) => format_int_with_commas(v),

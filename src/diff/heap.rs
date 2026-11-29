@@ -29,7 +29,7 @@ impl<T> Contributor<T> {
     }
 }
 
-/// Which computed quantity left the f64 range although both input values were finite.
+/// Which computed quantity left the legacy f64 accumulator range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverflowQuantity {
     /// A numeric input token exceeded the bounded exact-decimal contract.

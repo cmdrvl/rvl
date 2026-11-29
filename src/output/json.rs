@@ -7,6 +7,7 @@ use crate::profile::{ColumnRegistryRunInfo, ResolvedProfile};
 use crate::refusal::codes::RefusalCode;
 use serde::Serialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -122,6 +123,27 @@ pub struct Metrics {
     pub total_change: Option<f64>,
     pub max_abs_delta: Option<f64>,
     pub top_k_coverage: Option<f64>,
+}
+
+/// Exact numeric spellings used by the CLI renderer. The public report structs retain their
+/// historical `f64` fields for library compatibility; the command output is rendered through
+/// this parallel representation so those fields cannot round a valid exact decimal.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExactOutputValues {
+    pub(crate) threshold: String,
+    pub(crate) tolerance: String,
+    pub(crate) total_change: Option<String>,
+    pub(crate) max_abs_delta: Option<String>,
+    pub(crate) contributors: Vec<ExactContributorValues>,
+    pub(crate) column_max_abs_delta: Vec<Option<String>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExactContributorValues {
+    pub(crate) old: Option<String>,
+    pub(crate) new: Option<String>,
+    pub(crate) delta: Option<String>,
+    pub(crate) contribution: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -506,6 +528,181 @@ impl JsonOutput {
 
 pub fn render_json(output: &JsonOutput) -> Result<String, serde_json::Error> {
     serde_json::to_string(output)
+}
+
+pub(crate) fn render_json_exact(
+    output: &JsonOutput,
+    exact: &ExactOutputValues,
+) -> Result<String, serde_json::Error> {
+    let threshold = raw_number_or_f64(&exact.threshold, output.threshold)?;
+    let tolerance = raw_number_or_f64(&exact.tolerance, output.tolerance)?;
+    let total_change =
+        raw_optional_number(output.metrics.total_change, exact.total_change.as_deref())?;
+    let max_abs_delta =
+        raw_optional_number(output.metrics.max_abs_delta, exact.max_abs_delta.as_deref())?;
+    let metrics = ExactMetrics {
+        total_change,
+        max_abs_delta,
+        top_k_coverage: output.metrics.top_k_coverage,
+    };
+
+    let contributors = output
+        .contributors
+        .iter()
+        .enumerate()
+        .map(|(index, contributor)| {
+            let exact_values = exact.contributors.get(index);
+            Ok(ExactContributor {
+                row_id: contributor.row_id.clone(),
+                row_key: contributor.row_key.clone(),
+                column: contributor.column.clone(),
+                old: raw_optional_number(
+                    contributor.old,
+                    exact_values.and_then(|values| values.old.as_deref()),
+                )?,
+                new: raw_optional_number(
+                    contributor.new,
+                    exact_values.and_then(|values| values.new.as_deref()),
+                )?,
+                delta: raw_optional_number(
+                    contributor.delta,
+                    exact_values.and_then(|values| values.delta.as_deref()),
+                )?,
+                contribution: raw_optional_number(
+                    contributor.contribution,
+                    exact_values.and_then(|values| values.contribution.as_deref()),
+                )?,
+                share: contributor.share,
+                cumulative_share: contributor.cumulative_share,
+            })
+        })
+        .collect::<Result<Vec<_>, serde_json::Error>>()?;
+
+    let column_changes = output
+        .column_changes
+        .iter()
+        .enumerate()
+        .map(|(index, change)| {
+            Ok(ExactColumnChange {
+                column: change.column.clone(),
+                changed_cells: change.changed_cells,
+                max_abs_delta: raw_optional_number(
+                    change.max_abs_delta,
+                    exact
+                        .column_max_abs_delta
+                        .get(index)
+                        .and_then(Option::as_deref),
+                )?,
+            })
+        })
+        .collect::<Result<Vec<_>, serde_json::Error>>()?;
+
+    serde_json::to_string(&ExactJsonOutput {
+        version: output.version,
+        outcome: output.outcome,
+        mode: output.mode,
+        profile_id: output.profile_id.clone(),
+        profile_sha256: output.profile_sha256.clone(),
+        lock: output.lock.clone(),
+        files: output.files.clone(),
+        alignment: output.alignment.clone(),
+        dialect: output.dialect.clone(),
+        threshold,
+        tolerance,
+        counts: output.counts.clone(),
+        metrics,
+        audit: output.audit.clone(),
+        limits: output.limits,
+        contributors,
+        column_changes,
+        column_changes_note: output.column_changes_note,
+        field_changes: output.field_changes.clone(),
+        non_numeric: output.non_numeric.clone(),
+        refusal: output.refusal.clone(),
+    })
+}
+
+#[derive(Debug, Serialize)]
+struct ExactJsonOutput {
+    version: &'static str,
+    outcome: Outcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<OutputMode>,
+    profile_id: Option<String>,
+    profile_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    lock: Vec<crate::lock::LockReceipt>,
+    files: Files,
+    alignment: Alignment,
+    dialect: Dialect,
+    threshold: Box<RawValue>,
+    tolerance: Box<RawValue>,
+    counts: Counts,
+    metrics: ExactMetrics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audit: Option<Audit>,
+    limits: Limits,
+    contributors: Vec<ExactContributor>,
+    column_changes: Vec<ExactColumnChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    column_changes_note: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field_changes: Option<Vec<FieldChange>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    non_numeric: Option<NonNumericReport>,
+    refusal: Option<Refusal>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExactMetrics {
+    total_change: Option<Box<RawValue>>,
+    max_abs_delta: Option<Box<RawValue>>,
+    top_k_coverage: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExactContributor {
+    row_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row_key: Option<Vec<String>>,
+    column: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old: Option<Box<RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new: Option<Box<RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delta: Option<Box<RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contribution: Option<Box<RawValue>>,
+    share: f64,
+    cumulative_share: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct ExactColumnChange {
+    column: String,
+    changed_cells: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_abs_delta: Option<Box<RawValue>>,
+}
+
+fn raw_number_or_f64(text: &str, fallback: f64) -> Result<Box<RawValue>, serde_json::Error> {
+    if text.is_empty() {
+        RawValue::from_string(fallback.to_string())
+    } else {
+        RawValue::from_string(text.to_owned())
+    }
+}
+
+fn raw_optional_number(
+    fallback: Option<f64>,
+    exact: Option<&str>,
+) -> Result<Option<Box<RawValue>>, serde_json::Error> {
+    match (fallback, exact) {
+        (_, Some(exact)) => raw_number_or_f64(exact, fallback.unwrap_or(0.0)).map(Some),
+        (None, None) => Ok(None),
+        (Some(value), None) => RawValue::from_string(value.to_string()).map(Some),
+    }
 }
 
 pub fn encode_identifier_for_json(bytes: &[u8]) -> String {

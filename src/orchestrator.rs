@@ -52,20 +52,20 @@ use crate::numeric::missing::is_missing_token;
 use crate::numeric::parse::parse_numeric;
 use crate::output::human::header::{
     Alignment as HumanAlignment, CheckedCounts, ColumnCounts, DialectReceipt, HumanHeader,
-    Profile as HumanProfile, RefusalHeader, Settings as HumanSettings, render_real_no_real_header,
-    render_refusal_header,
+    Profile as HumanProfile, RefusalHeader, Settings as HumanSettings,
+    render_real_no_real_header_exact, render_refusal_header_exact,
 };
-use crate::output::human::no_real::{NoRealBody, render_no_real_body};
+use crate::output::human::no_real::render_no_real_body_exact;
 use crate::output::human::real_change::{
-    RealChangeBody, RealChangeColumnChange, RealChangeContributor, RealChangeFieldChange,
-    render_real_change_body,
+    ExactRealChangeBody, ExactRealChangeColumnChange, ExactRealChangeContributor,
+    RealChangeColumnChange, RealChangeFieldChange, render_real_change_body_exact,
 };
 use crate::output::human::refusal::{RefusalBody, render_refusal_body};
 use crate::output::json::{
     Alignment as JsonAlignment, Audit as JsonAudit, CategoricalTransition, ColumnChange, Counts,
-    DateShift, Dialect, DialectSide, FieldChange as JsonFieldChange, Files, JsonContext,
-    JsonOutput, Metrics, NonNumericReport, NullityFlip, OutputMode as JsonOutputMode,
-    Refusal as JsonRefusal, RowChurn, TextChurn,
+    DateShift, Dialect, DialectSide, ExactContributorValues, ExactOutputValues,
+    FieldChange as JsonFieldChange, Files, JsonContext, JsonOutput, Metrics, NonNumericReport,
+    NullityFlip, OutputMode as JsonOutputMode, Refusal as JsonRefusal, RowChurn, TextChurn,
 };
 use crate::profile::{ColumnRegistryRunInfo, ResolvedProfile};
 #[cfg(feature = "cli")]
@@ -153,6 +153,8 @@ struct RunContext<'a> {
 struct RealChangeRenderContext<'a> {
     details: &'a [ContributionDetail],
     column_change_stats: &'a BTreeMap<Vec<u8>, ColumnChangeStats>,
+    total_change: &'a ExactDecimal,
+    max_abs_delta: &'a ExactDecimal,
     coverage: f64,
     alignment_label: Option<&'a str>,
     field_details: &'a [FieldChangeDetail],
@@ -1419,9 +1421,9 @@ fn run_diff(
 
     let alignment_label = alignment_key_columns.map(render_key_human);
 
-    // Finite inputs whose difference or sum leaves the f64 range have no verdict (bd-9ss). This
-    // sits after the E_NEED_KEY gate (a reordered row-order file is the likelier cause there) and
-    // before the audit-limit, audit and coverage branches, so none can see a non-finite total.
+    // Core arithmetic has already produced the exact total. Coverage is the one intentionally
+    // f64-derived presentation ratio; a ratio failure remains a typed refusal, while a value that
+    // only exceeds f64 output range is rendered through the exact parallel report below.
     let coverage = match evaluate_coverage(&contributions, &total_change, args.threshold_decimal())
     {
         Ok(coverage) => coverage,
@@ -1442,26 +1444,6 @@ fn run_diff(
             return Ok(render_refusal_with_context(refusal, args, context));
         }
     };
-    if metrics.total_change.is_none() || metrics.max_abs_delta.is_none() {
-        let refusal = numeric_overflow_refusal(
-            last_contributing_cell.map(|cell| (cell, OverflowQuantity::TotalChange)),
-            rerun_paths,
-        );
-        let mut counts = counts.clone();
-        counts.numeric_cells_checked = None;
-        counts.numeric_cells_changed = None;
-        let context = RefusalContext {
-            key: alignment_key_columns,
-            dialect_old,
-            dialect_new,
-            alignment: alignment_mode,
-            profile: active_profile.info.clone(),
-            counts,
-            metrics: Metrics::default(),
-        };
-        return Ok(render_refusal_with_context(refusal, args, context));
-    }
-
     if audit_mode && audit_changes > args.max_audit_changes {
         let refusal = RefusalPayload::with_default_next(
             RefusalCode::AuditLimit,
@@ -1534,7 +1516,12 @@ fn run_diff(
             .as_ref()
             .is_some_and(non_numeric_report_has_change);
         if total_change.is_zero() && field_audit.changed == 0 && !non_numeric_changed {
-            return Ok(render_no_real_change(args, ctx, alignment_label.as_deref()));
+            return Ok(render_no_real_change(
+                args,
+                ctx,
+                alignment_label.as_deref(),
+                &max_abs_delta,
+            ));
         }
         sort_contribution_details(&mut exhaustive_details);
         return Ok(render_real_change(
@@ -1543,6 +1530,8 @@ fn run_diff(
             RealChangeRenderContext {
                 details: &exhaustive_details,
                 column_change_stats: &column_change_stats,
+                total_change: &total_change,
+                max_abs_delta: &max_abs_delta,
                 coverage: 1.0,
                 alignment_label: alignment_label.as_deref(),
                 field_details: &field_audit.details,
@@ -1563,7 +1552,12 @@ fn run_diff(
                 counts,
                 metrics,
             );
-            Ok(render_no_real_change(args, ctx, alignment_label.as_deref()))
+            Ok(render_no_real_change(
+                args,
+                ctx,
+                alignment_label.as_deref(),
+                &max_abs_delta,
+            ))
         }
         CoverageDecision::Diffuse { top_k } => {
             let top_k_coverage = match crate::numeric::exact::ratio_f64(&top_k, &total_change) {
@@ -1663,6 +1657,8 @@ fn run_diff(
                 RealChangeRenderContext {
                     details: &details,
                     column_change_stats: &column_change_stats,
+                    total_change: &total_change,
+                    max_abs_delta: &max_abs_delta,
                     coverage,
                     alignment_label: alignment_label.as_deref(),
                     field_details: &[],
@@ -2279,9 +2275,11 @@ fn render_refusal_with_context(
         let detail = refusal_detail_json(&refusal.detail);
         let mut refusal_json = JsonRefusal::new(refusal.code, refusal.code.reason(), detail);
         refusal_json.next_command = next_command;
-        let output = JsonOutput::refusal(ctx, refusal_json)
-            .to_string()
-            .unwrap_or_else(|_| "{}".to_string());
+        let output = crate::output::json::render_json_exact(
+            &JsonOutput::refusal(ctx, refusal_json),
+            &exact_output_values(args),
+        )
+        .unwrap_or_else(|_| "{}".to_string());
         PipelineResult {
             outcome: Outcome::Refusal,
             output,
@@ -2308,7 +2306,10 @@ fn render_refusal_with_context(
                 tolerance: args.tolerance,
             },
         };
-        lines.extend(render_refusal_header(&header));
+        lines.extend(render_refusal_header_exact(
+            &header,
+            &args.tolerance_decimal().to_normalized_string(),
+        ));
         lines.push(String::new());
         let body = RefusalBody {
             code: refusal.code,
@@ -2338,12 +2339,22 @@ fn render_no_real_change(
     args: &CompareOptions,
     ctx: JsonContext,
     alignment_label: Option<&str>,
+    max_abs_delta: &ExactDecimal,
 ) -> PipelineResult {
     let run_profile = profile_from_json_context(&ctx);
+    let arithmetic_zero = ExactDecimal::parse("0").expect("zero decimal");
     let result = if args.json {
-        let output = JsonOutput::no_real_change(ctx)
-            .to_string()
-            .unwrap_or_else(|_| "{}".to_string());
+        let output = crate::output::json::render_json_exact(
+            &JsonOutput::no_real_change(ctx),
+            &ExactOutputValues {
+                total_change: Some(crate::numeric::exact::to_rvl_output_string(
+                    &arithmetic_zero,
+                )),
+                max_abs_delta: Some(crate::numeric::exact::to_rvl_output_string(max_abs_delta)),
+                ..exact_output_values(args)
+            },
+        )
+        .unwrap_or_else(|_| "{}".to_string());
         PipelineResult {
             outcome: Outcome::NoRealChange,
             output,
@@ -2359,7 +2370,7 @@ fn render_no_real_change(
             "NO REAL CHANGE".to_string(),
             String::new(),
         ];
-        lines.extend(render_human_header_lines(
+        lines.extend(render_human_header_lines_exact(
             args,
             &ctx,
             alignment_label,
@@ -2367,11 +2378,10 @@ fn render_no_real_change(
             &new_display,
         ));
         lines.push(String::new());
-        let body = NoRealBody {
-            max_abs_delta: ctx.metrics.max_abs_delta.unwrap_or(0.0),
-            tolerance: args.tolerance,
-        };
-        lines.extend(render_no_real_body(&body));
+        lines.extend(render_no_real_body_exact(
+            &crate::numeric::exact::to_rvl_output_string(max_abs_delta),
+            &args.tolerance_decimal().to_normalized_string(),
+        ));
         PipelineResult {
             outcome: Outcome::NoRealChange,
             output: lines.join("\n"),
@@ -2393,13 +2403,14 @@ fn render_real_change(
     let RealChangeRenderContext {
         details,
         column_change_stats,
+        total_change,
+        max_abs_delta,
         coverage,
         alignment_label,
         field_details,
         redaction_key,
     } = render_context;
     let run_profile = profile_from_json_context(&ctx);
-    let total_change = ctx.metrics.total_change.unwrap_or(0.0);
     let audit_mode = matches!(
         ctx.mode,
         Some(JsonOutputMode::ExhaustiveNumeric | JsonOutputMode::NonNumeric)
@@ -2415,9 +2426,17 @@ fn render_real_change(
             build_json_column_changes(column_change_stats, args.explicit, &mut marker);
         let mut ctx = ctx;
         ctx.column_changes = column_changes.clone();
-        let output = JsonOutput::real_change(ctx, contributors)
-            .to_string()
-            .unwrap_or_else(|_| "{}".to_string());
+        let output = crate::output::json::render_json_exact(
+            &JsonOutput::real_change(ctx, contributors),
+            &exact_output_values_for_real_change(
+                args,
+                total_change,
+                max_abs_delta,
+                details,
+                column_change_stats,
+            ),
+        )
+        .unwrap_or_else(|_| "{}".to_string());
         PipelineResult {
             outcome: Outcome::RealChange,
             output,
@@ -2433,7 +2452,7 @@ fn render_real_change(
             "REAL CHANGE".to_string(),
             String::new(),
         ];
-        lines.extend(render_human_header_lines(
+        lines.extend(render_human_header_lines_exact(
             args,
             &ctx,
             alignment_label,
@@ -2442,15 +2461,20 @@ fn render_real_change(
         ));
         lines.push(String::new());
         let mut marker = Marker::new(redaction_key);
-        let contributors =
-            build_human_contributors(details, total_change, args.explicit, &mut marker);
-        let column_changes =
-            build_human_column_changes(column_change_stats, args.explicit, &mut marker);
+        let exact_contributors =
+            build_exact_human_contributors(details, total_change, args.explicit, &mut marker);
+        let exact_column_changes =
+            build_exact_human_column_changes(column_change_stats, args.explicit, &mut marker);
+        let column_changes = build_human_column_changes(
+            column_change_stats,
+            args.explicit,
+            &mut Marker::new(redaction_key),
+        );
         let field_changes =
             build_human_field_changes(field_details, args.explicit, args.non_numeric);
-        let body = RealChangeBody {
-            contributors: &contributors,
-            column_changes: &column_changes,
+        let body = ExactRealChangeBody {
+            contributors: &exact_contributors,
+            column_changes: &exact_column_changes,
             field_changes: &field_changes,
             coverage,
             threshold: args.threshold,
@@ -2458,7 +2482,7 @@ fn render_real_change(
             audit_mode,
             audit_fields: args.audit_fields || args.non_numeric,
         };
-        lines.extend(render_real_change_body(&body));
+        lines.extend(render_real_change_body_exact(&body));
         PipelineResult {
             outcome: Outcome::RealChange,
             output: lines.join("\n"),
@@ -2475,18 +2499,20 @@ fn render_real_change(
     };
 
     #[cfg(feature = "cli")]
-    capsule::write_capsule(
-        args,
-        &result,
-        &CapsuleRunSummary::real_change(
-            contributor_summary,
-            build_capsule_column_changes(column_change_stats, args.explicit, redaction_key),
-        ),
-    );
+    if let (Some(contributor_summary), Some(column_changes)) = (
+        contributor_summary,
+        build_capsule_column_changes(column_change_stats, args.explicit, redaction_key),
+    ) {
+        capsule::write_capsule(
+            args,
+            &result,
+            &CapsuleRunSummary::real_change(contributor_summary, column_changes),
+        );
+    }
     result
 }
 
-fn render_human_header_lines(
+fn render_human_header_lines_exact(
     args: &CompareOptions,
     ctx: &JsonContext,
     alignment_label: Option<&str>,
@@ -2555,7 +2581,8 @@ fn render_human_header_lines(
         },
     };
 
-    let mut lines = render_real_no_real_header(&header);
+    let mut lines =
+        render_real_no_real_header_exact(&header, &args.tolerance_decimal().to_normalized_string());
     if let Some(membership) = ctx.alignment.key_membership.as_ref() {
         lines.push(format!(
             "Key membership: overlap={} old_only={} new_only={}",
@@ -2706,52 +2733,110 @@ fn mark_contributor(marker: &mut Marker<'_>, id: &CellId) -> (String, String) {
     (row, column)
 }
 
-fn build_human_contributors(
+fn exact_legacy_f64(value: &ExactDecimal) -> f64 {
+    crate::numeric::exact::to_output_f64(value).unwrap_or(0.0)
+}
+
+fn exact_ratio(numerator: &ExactDecimal, denominator: &ExactDecimal) -> f64 {
+    crate::numeric::exact::ratio_f64(numerator, denominator).unwrap_or(0.0)
+}
+
+fn exact_output_values(args: &CompareOptions) -> ExactOutputValues {
+    ExactOutputValues {
+        threshold: crate::numeric::exact::to_rvl_output_string(args.threshold_decimal()),
+        tolerance: crate::numeric::exact::to_rvl_output_string(args.tolerance_decimal()),
+        ..ExactOutputValues::default()
+    }
+}
+
+fn exact_output_values_for_real_change(
+    args: &CompareOptions,
+    total_change: &ExactDecimal,
+    max_abs_delta: &ExactDecimal,
     details: &[ContributionDetail],
-    total_change: f64,
+    column_change_stats: &BTreeMap<Vec<u8>, ColumnChangeStats>,
+) -> ExactOutputValues {
+    let mut values = exact_output_values(args);
+    values.total_change = Some(crate::numeric::exact::to_rvl_output_string(total_change));
+    values.max_abs_delta = Some(crate::numeric::exact::to_rvl_output_string(max_abs_delta));
+    if args.explicit {
+        values.contributors = details
+            .iter()
+            .map(|detail| ExactContributorValues {
+                old: Some(crate::numeric::exact::to_rvl_output_string(&detail.old)),
+                new: Some(crate::numeric::exact::to_rvl_output_string(&detail.new)),
+                delta: Some(crate::numeric::exact::to_rvl_output_string(&detail.delta)),
+                contribution: Some(crate::numeric::exact::to_rvl_output_string(
+                    &detail.contribution,
+                )),
+            })
+            .collect();
+        values.column_max_abs_delta = column_change_stats
+            .values()
+            .map(|stats| {
+                Some(crate::numeric::exact::to_rvl_output_string(
+                    &stats.max_abs_delta,
+                ))
+            })
+            .collect();
+    }
+    values
+}
+
+fn build_exact_human_contributors(
+    details: &[ContributionDetail],
+    total_change: &ExactDecimal,
     explicit: bool,
     marker: &mut Marker<'_>,
-) -> Vec<RealChangeContributor> {
-    let mut cumulative = 0.0;
+) -> Vec<ExactRealChangeContributor> {
     details
         .iter()
-        .map(|detail| {
-            let share = if total_change > 0.0 {
-                detail.contribution / total_change
+        .map(|detail| ExactRealChangeContributor {
+            label: if explicit {
+                render_cell_label(&detail.id)
             } else {
-                0.0
-            };
-            cumulative += share;
-            RealChangeContributor {
-                label: if explicit {
-                    render_cell_label(&detail.id)
-                } else {
-                    let (row, column) = mark_contributor(marker, &detail.id);
-                    format!("{row}.{column}")
-                },
-                old: detail.old,
-                new: detail.new,
-                delta: detail.delta,
-                share,
-            }
+                let (row, column) = mark_contributor(marker, &detail.id);
+                format!("{row}.{column}")
+            },
+            old: detail.old.to_normalized_string(),
+            new: detail.new.to_normalized_string(),
+            delta: detail.delta.to_normalized_string(),
+            share: exact_ratio(&detail.contribution, total_change),
+        })
+        .collect()
+}
+
+fn build_exact_human_column_changes(
+    stats: &BTreeMap<Vec<u8>, ColumnChangeStats>,
+    explicit: bool,
+    marker: &mut Marker<'_>,
+) -> Vec<ExactRealChangeColumnChange> {
+    stats
+        .iter()
+        .map(|(column, stats)| ExactRealChangeColumnChange {
+            label: if explicit {
+                render_identifier_human(column)
+            } else {
+                marker.mark(Namespace::Column, column)
+            },
+            changed_cells: stats.changed_cells,
+            max_abs_delta: explicit.then_some(crate::numeric::exact::to_rvl_output_string(
+                &stats.max_abs_delta,
+            )),
         })
         .collect()
 }
 
 fn build_json_contributors(
     details: &[ContributionDetail],
-    total_change: f64,
+    total_change: &ExactDecimal,
     explicit: bool,
     marker: &mut Marker<'_>,
 ) -> Vec<crate::output::json::Contributor> {
     let mut contributors = Vec::with_capacity(details.len());
     let mut cumulative = 0.0;
     for detail in details {
-        let share = if total_change > 0.0 {
-            detail.contribution / total_change
-        } else {
-            0.0
-        };
+        let share = exact_ratio(&detail.contribution, total_change);
         cumulative += share;
         if !explicit {
             let (row, column) = mark_contributor(marker, &detail.id);
@@ -2765,10 +2850,10 @@ fn build_json_contributors(
             row_id,
             row_key,
             &detail.id.column,
-            detail.old,
-            detail.new,
-            detail.delta,
-            detail.contribution,
+            exact_legacy_f64(&detail.old),
+            exact_legacy_f64(&detail.new),
+            exact_legacy_f64(&detail.delta),
+            exact_legacy_f64(&detail.contribution),
             share,
             cumulative,
             explicit,
@@ -2791,7 +2876,7 @@ fn build_human_column_changes(
                 marker.mark(Namespace::Column, column)
             },
             changed_cells: stats.changed_cells,
-            max_abs_delta: explicit.then_some(stats.max_abs_delta),
+            max_abs_delta: explicit.then_some(exact_legacy_f64(&stats.max_abs_delta)),
         })
         .collect()
 }
@@ -2810,7 +2895,7 @@ fn build_json_column_changes(
                 marker.mark(Namespace::Column, column)
             },
             changed_cells: stats.changed_cells,
-            max_abs_delta: explicit.then_some(stats.max_abs_delta),
+            max_abs_delta: explicit.then_some(exact_legacy_f64(&stats.max_abs_delta)),
         })
         .collect()
 }
@@ -2820,18 +2905,30 @@ fn build_capsule_column_changes(
     stats: &BTreeMap<Vec<u8>, ColumnChangeStats>,
     explicit: bool,
     redaction_key: Option<&RedactionKey>,
-) -> Vec<CapsuleColumnChange> {
+) -> Option<Vec<CapsuleColumnChange>> {
     let mut marker = Marker::new(redaction_key);
     stats
         .iter()
-        .map(|(column, stats)| CapsuleColumnChange {
-            column: if explicit {
-                encode_identifier_json(column)
+        .map(|(column, stats)| {
+            let max_abs_delta = if explicit {
+                Some(
+                    serde_json::value::RawValue::from_string(
+                        stats.max_abs_delta.to_normalized_string(),
+                    )
+                    .ok()?,
+                )
             } else {
-                marker.mark(Namespace::Column, column)
-            },
-            changed_cells: stats.changed_cells,
-            max_abs_delta: explicit.then_some(stats.max_abs_delta),
+                None
+            };
+            Some(CapsuleColumnChange {
+                column: if explicit {
+                    encode_identifier_json(column)
+                } else {
+                    marker.mark(Namespace::Column, column)
+                },
+                changed_cells: stats.changed_cells,
+                max_abs_delta,
+            })
         })
         .collect()
 }
@@ -3338,34 +3435,36 @@ fn is_leap_year(year: i64) -> bool {
 #[cfg(feature = "cli")]
 fn build_capsule_contributor_summary(
     details: &[ContributionDetail],
-    total_change: f64,
+    total_change: &ExactDecimal,
     coverage: f64,
-) -> CapsuleContributorSummary {
+) -> Option<CapsuleContributorSummary> {
     let top = details
         .iter()
         .map(|detail| {
-            let share = if total_change > 0.0 {
-                detail.contribution / total_change
-            } else {
-                0.0
-            };
+            let share = exact_ratio(&detail.contribution, total_change);
             let (row_id, row_key) = encode_row_id_json(&detail.id.row_id);
-            CapsuleContributor {
+            Some(CapsuleContributor {
                 row_id,
                 row_key,
                 column: encode_identifier_json(&detail.id.column),
-                delta: detail.delta,
-                contribution: detail.contribution,
+                delta: serde_json::value::RawValue::from_string(
+                    crate::numeric::exact::to_rvl_output_string(&detail.delta),
+                )
+                .ok()?,
+                contribution: serde_json::value::RawValue::from_string(
+                    crate::numeric::exact::to_rvl_output_string(&detail.contribution),
+                )
+                .ok()?,
                 share,
-            }
+            })
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
 
-    CapsuleContributorSummary {
+    Some(CapsuleContributorSummary {
         count: details.len(),
         coverage,
         top,
-    }
+    })
 }
 
 fn encode_row_id_json(row_id: &RowId) -> (String, Option<Vec<String>>) {
@@ -3468,10 +3567,10 @@ fn map_encoding_issue(bytes: &[u8], issue: InputEncodingIssue) -> EncodingIssue 
 #[derive(Clone)]
 struct ContributionDetail {
     id: CellId,
-    old: f64,
-    new: f64,
-    delta: f64,
-    contribution: f64,
+    old: ExactDecimal,
+    new: ExactDecimal,
+    delta: ExactDecimal,
+    contribution: ExactDecimal,
 }
 
 #[derive(Clone)]
@@ -3481,20 +3580,31 @@ struct ExactContribution {
     tie_break: u64,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone)]
 struct ColumnChangeStats {
     changed_cells: u64,
-    max_abs_delta: f64,
+    max_abs_delta: ExactDecimal,
+}
+
+impl Default for ColumnChangeStats {
+    fn default() -> Self {
+        Self {
+            changed_cells: 0,
+            max_abs_delta: ExactDecimal::parse("0").expect("zero decimal"),
+        }
+    }
 }
 
 fn record_column_change(
     stats: &mut BTreeMap<Vec<u8>, ColumnChangeStats>,
     column: &[u8],
-    delta: f64,
+    delta: &ExactDecimal,
 ) {
     let entry = stats.entry(column.to_vec()).or_default();
     entry.changed_cells += 1;
-    entry.max_abs_delta = entry.max_abs_delta.max(delta.abs());
+    if delta > &entry.max_abs_delta {
+        entry.max_abs_delta = delta.clone();
+    }
 }
 
 fn exact_contributor_order(
@@ -3541,16 +3651,13 @@ impl ExactAccumulator<'_> {
             *self.max_abs_delta = abs.clone();
         }
         let zero = ExactDecimal::parse("0").expect("zero decimal");
-        let contribution = if abs <= *self.tolerance { zero } else { abs };
-        let delta_f64 = crate::numeric::exact::to_output_f64(&delta)
-            .map_err(|_| (id.clone(), OverflowQuantity::Delta))?;
-        let contribution_f64 = crate::numeric::exact::to_output_f64(&contribution)
-            .map_err(|_| (id.clone(), OverflowQuantity::Delta))?;
+        let contribution = if abs <= *self.tolerance {
+            zero
+        } else {
+            abs.clone()
+        };
         *self.total_change = checked_add(self.total_change, &contribution)
             .map_err(|_| (id.clone(), OverflowQuantity::TotalChange))?;
-        if crate::numeric::exact::to_output_f64(self.total_change).is_err() {
-            return Err((id.clone(), OverflowQuantity::TotalChange));
-        }
         if contribution.is_zero() {
             return Ok(());
         }
@@ -3558,18 +3665,14 @@ impl ExactAccumulator<'_> {
         *self.last_contributing_cell = Some(id.clone());
 
         *self.numeric_cells_changed = self.numeric_cells_changed.saturating_add(1);
-        let old_f64 = crate::numeric::exact::to_output_f64(&old)
-            .map_err(|_| (id.clone(), OverflowQuantity::Delta))?;
-        let new_f64 = crate::numeric::exact::to_output_f64(&new)
-            .map_err(|_| (id.clone(), OverflowQuantity::Delta))?;
-        record_column_change(self.column_change_stats, &id.column, delta_f64);
+        record_column_change(self.column_change_stats, &id.column, &abs);
         if exhaustive && *self.numeric_cells_changed <= max_audit_changes {
             self.exhaustive_details.push(ContributionDetail {
                 id: id.clone(),
-                old: old_f64,
-                new: new_f64,
-                delta: delta_f64,
-                contribution: contribution_f64,
+                old: old.clone(),
+                new: new.clone(),
+                delta: delta.clone(),
+                contribution: contribution.clone(),
             });
         }
         self.top.push(ExactContribution {
@@ -3598,7 +3701,7 @@ struct FieldChangeDetail {
 
 fn sort_contribution_details(details: &mut [ContributionDetail]) {
     details.sort_by(
-        |left, right| match right.contribution.total_cmp(&left.contribution) {
+        |left, right| match right.contribution.cmp(&left.contribution) {
             std::cmp::Ordering::Equal => left.id.cmp(&right.id),
             ord => ord,
         },
@@ -3851,16 +3954,10 @@ fn collect_details(
                         if top_item.id == cell_id {
                             details[idx] = Some(ContributionDetail {
                                 id: cell_id.clone(),
-                                old: crate::numeric::exact::to_output_f64(&old_val)
-                                    .map_err(|_| (cell_id.clone(), OverflowQuantity::Delta))?,
-                                new: crate::numeric::exact::to_output_f64(&new_val)
-                                    .map_err(|_| (cell_id.clone(), OverflowQuantity::Delta))?,
-                                delta: crate::numeric::exact::to_output_f64(&delta)
-                                    .map_err(|_| (cell_id.clone(), OverflowQuantity::Delta))?,
-                                contribution: crate::numeric::exact::to_output_f64(&contribution)
-                                    .map_err(|_| {
-                                    (cell_id.clone(), OverflowQuantity::Delta)
-                                })?,
+                                old: old_val.clone(),
+                                new: new_val.clone(),
+                                delta: delta.clone(),
+                                contribution: contribution.clone(),
                             });
                         }
                     }
@@ -3924,16 +4021,10 @@ fn collect_details(
                         if top_item.id == cell_id {
                             details[idx] = Some(ContributionDetail {
                                 id: cell_id.clone(),
-                                old: crate::numeric::exact::to_output_f64(&old_val)
-                                    .map_err(|_| (cell_id.clone(), OverflowQuantity::Delta))?,
-                                new: crate::numeric::exact::to_output_f64(&new_val)
-                                    .map_err(|_| (cell_id.clone(), OverflowQuantity::Delta))?,
-                                delta: crate::numeric::exact::to_output_f64(&delta)
-                                    .map_err(|_| (cell_id.clone(), OverflowQuantity::Delta))?,
-                                contribution: crate::numeric::exact::to_output_f64(&contribution)
-                                    .map_err(|_| {
-                                    (cell_id.clone(), OverflowQuantity::Delta)
-                                })?,
+                                old: old_val.clone(),
+                                new: new_val.clone(),
+                                delta: delta.clone(),
+                                contribution: contribution.clone(),
                             });
                         }
                     }

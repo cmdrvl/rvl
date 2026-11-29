@@ -3,8 +3,10 @@ use std::path::Path;
 
 use cmdrvl_core::hash::{Algorithm, hash_bytes as prefixed_hash};
 use serde::Serialize;
+use serde_json::value::RawValue;
 
 use crate::api::{CompareOptions, KeyMode};
+use crate::cli::args::exact_cli_decimal_text;
 use crate::cli::exit::Outcome;
 use crate::profile::render_profile_yaml_with_registry_override;
 use crate::witness::hash::hash_bytes;
@@ -68,8 +70,8 @@ pub(super) struct CapsuleContributor {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub row_key: Option<Vec<String>>,
     pub column: String,
-    pub delta: f64,
-    pub contribution: f64,
+    pub delta: Box<RawValue>,
+    pub contribution: Box<RawValue>,
     pub share: f64,
 }
 
@@ -78,7 +80,7 @@ pub(super) struct CapsuleColumnChange {
     pub column: String,
     pub changed_cells: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_abs_delta: Option<f64>,
+    pub max_abs_delta: Option<Box<RawValue>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -109,8 +111,8 @@ struct CapsuleArgs {
     key_mode: KeyMode,
     profile: Option<String>,
     profile_id: Option<String>,
-    threshold: f64,
-    tolerance: f64,
+    threshold: Box<RawValue>,
+    tolerance: Box<RawValue>,
     delimiter: Option<String>,
     exhaustive: bool,
     audit_fields: bool,
@@ -182,6 +184,16 @@ pub(super) fn write_capsule(
         .map(|profile| render_profile_yaml_with_registry_override(profile, registry_override))
         .map(String::into_bytes);
 
+    let Ok(threshold) = RawValue::from_string(crate::numeric::exact::to_rvl_output_string(
+        args.threshold_decimal(),
+    )) else {
+        return;
+    };
+    let Ok(tolerance) = RawValue::from_string(crate::numeric::exact::to_rvl_output_string(
+        args.tolerance_decimal(),
+    )) else {
+        return;
+    };
     let args_manifest = CapsuleArgs {
         old: old_path,
         new: new_path,
@@ -192,8 +204,8 @@ pub(super) fn write_capsule(
             .as_ref()
             .map(|path| path.to_string_lossy().to_string()),
         profile_id: args.profile_id.clone(),
-        threshold: args.threshold,
-        tolerance: args.tolerance,
+        threshold,
+        tolerance,
         delimiter: args.delimiter.map(|d| format!("0x{d:02x}")),
         exhaustive: args.exhaustive,
         audit_fields: args.audit_fields,
@@ -383,9 +395,17 @@ pub(super) fn build_comparison_command(
         parts.push(shell_escape(profile_id));
     }
     parts.push("--threshold".to_string());
-    parts.push(args.threshold.to_string());
+    parts.push(exact_cli_decimal_text(
+        "--threshold",
+        args.threshold,
+        args.threshold_decimal(),
+    ));
     parts.push("--tolerance".to_string());
-    parts.push(args.tolerance.to_string());
+    parts.push(exact_cli_decimal_text(
+        "--tolerance",
+        args.tolerance,
+        args.tolerance_decimal(),
+    ));
     if let Some(delimiter) = args.delimiter {
         parts.push("--delimiter".to_string());
         parts.push(format!("0x{delimiter:02x}"));

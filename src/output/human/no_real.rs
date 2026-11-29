@@ -19,6 +19,16 @@ pub fn render_no_real_body(ctx: &NoRealBody) -> Vec<String> {
     ]
 }
 
+pub(crate) fn render_no_real_body_exact(max_abs_delta: &str, tolerance: &str) -> Vec<String> {
+    vec![
+        format!(
+            "Max abs delta: {} (<= tolerance {}).",
+            max_abs_delta, tolerance
+        ),
+        "No numeric deltas above tolerance in common numeric columns.".to_string(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

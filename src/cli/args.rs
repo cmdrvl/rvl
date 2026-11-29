@@ -397,6 +397,20 @@ pub(crate) fn exact_cli_decimal(name: &str, fallback: f64) -> ExactDecimal {
     })
 }
 
+pub(crate) fn exact_cli_decimal_text(name: &str, fallback: f64, exact: &ExactDecimal) -> String {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let present = args.iter().enumerate().any(|(index, arg)| {
+        let text = arg.to_string_lossy();
+        text.strip_prefix(&format!("{name}=")).is_some()
+            || (text == name && args.get(index + 1).is_some())
+    });
+    if present {
+        exact.to_normalized_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
 /// NO_COLOR (any non-empty value) or TERM=dumb means no ANSI styling.
 pub(crate) fn color_disabled_by_env(
     no_color: Option<&std::ffi::OsStr>,

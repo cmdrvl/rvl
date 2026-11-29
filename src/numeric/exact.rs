@@ -118,6 +118,25 @@ pub fn to_output_f64(value: &ExactDecimal) -> Result<f64, DecimalError> {
     }
 }
 
+/// Render an exact value using rvl's released JSON-number presentation.
+///
+/// Released rvl printed an ordinary integer-valued f64 with a `.0` marker. Keep
+/// that spelling only when converting the exact value to f64 and parsing its
+/// shortest text round-trips to the same exact value. Values that would round
+/// or overflow stay in the core normalized form.
+pub fn to_rvl_output_string(value: &ExactDecimal) -> String {
+    let normalized = value.to_normalized_string();
+    if normalized.contains('.') || normalized.contains('e') {
+        return normalized;
+    }
+    if let Ok(legacy) = to_output_f64(value)
+        && ExactDecimal::parse(&legacy.to_string()).is_ok_and(|roundtrip| roundtrip == *value)
+    {
+        return format!("{normalized}.0");
+    }
+    normalized
+}
+
 /// Compute a displayable ratio after an exact comparison has already selected the verdict.
 pub fn ratio_f64(
     numerator: &ExactDecimal,

@@ -164,6 +164,16 @@ fn verdict(run: &Run, context: &str) -> Value {
     value
 }
 
+/// Extract a small JSON string field without converting any numeric fields through `f64`.
+/// Exact-decimal reports can contain valid JSON numbers outside serde_json::Value's f64 range.
+fn json_string_field<'a>(json: &'a str, field: &str) -> Option<&'a str> {
+    let needle = format!("\"{field}\":\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = &json[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
 // ── generators ──────────────────────────────────────────────────────────
 
 /// Distinct keys whose byte order differs from numeric or case-insensitive order.
@@ -613,8 +623,8 @@ fn tolerance_boundary_is_inclusive_and_spelling_does_not_matter() {
 /// A missing token (`NaN` is one), a non-finite spelling, or an overflowing literal beside
 /// ordinary numbers: never a panic or an unmatched exit code, never `null`-or-number confusion in
 /// the verdict, and never NO_REAL_CHANGE while a pair of finite numbers differs. Text spellings
-/// that are not numeric remain mixed types; exponent-form numbers are now exact numeric inputs and
-/// receive the typed output refusal when their legacy output fields cannot represent them.
+/// that are not numeric remain mixed types. Exponent-form numbers are exact numeric inputs and
+/// are answered even when the exact report number is outside f64's range.
 #[test]
 fn nan_and_non_finite_tokens_refuse_or_are_missing_never_a_false_no_change() {
     const SEED: u64 = 0xB001;
@@ -687,39 +697,39 @@ fn nan_and_non_finite_tokens_refuse_or_are_missing_never_a_false_no_change() {
             "{context}: panic: {}",
             run.stderr
         );
-        let value = verdict(&run, &context);
+        let outcome = json_string_field(&run.stdout, "outcome").unwrap_or("");
+        let code = json_string_field(&run.stdout, "code").unwrap_or("");
         // The row at `changed_row` is a finite pair that differs, so this is never "no change".
         assert_ne!(
-            value["outcome"], "NO_REAL_CHANGE",
-            "{context}\n{old_text}{new_text}{value}"
+            outcome, "NO_REAL_CHANGE",
+            "{context}\n{old_text}{new_text}{}",
+            run.stdout
         );
-        let code = value["refusal"]["code"].as_str().unwrap_or("");
         match class {
             // Both sides missing: the pair is skipped. One side missing: refusal.
-            0 if side == 2 => assert_eq!(value["outcome"], "REAL_CHANGE", "{context}\n{value}"),
-            0 => assert_eq!(code, "E_MISSINGNESS", "{context}\n{value}"),
+            0 if side == 2 => assert_eq!(outcome, "REAL_CHANGE", "{context}\n{}", run.stdout),
+            0 => assert_eq!(code, "E_MISSINGNESS", "{context}\n{}", run.stdout),
             1 if token.contains('e') || token.contains('E') => {
-                let outcome = value["outcome"].as_str().unwrap_or("");
                 assert!(
                     outcome == "REAL_CHANGE" || code == "E_NUMERIC_OVERFLOW",
-                    "{context}\n{value}"
+                    "{context}\n{}",
+                    run.stdout
                 );
             }
-            1 => assert_eq!(code, "E_MIXED_TYPES", "{context}\n{value}"),
+            1 => assert_eq!(code, "E_MIXED_TYPES", "{context}\n{}", run.stdout),
             _ => {
-                let outcome = value["outcome"].as_str().unwrap_or("");
                 assert!(
                     outcome == "REAL_CHANGE" || code == "E_DIFFUSE",
-                    "{context}: {value}"
+                    "{context}: {}",
+                    run.stdout
                 );
-                let total = value["metrics"]["total_change"].as_f64();
-                assert!(
-                    total.is_some_and(f64::is_finite),
-                    "{context}: total_change must be finite: {value}"
-                );
+                if let Ok(value) = serde_json::from_str::<Value>(&run.stdout) {
+                    let total = value["metrics"]["total_change"].as_f64();
+                    assert!(total.is_some_and(f64::is_finite), "{context}: {value}");
+                }
             }
         }
-        refusals += usize::from(value["outcome"] == "REFUSAL");
+        refusals += usize::from(outcome == "REFUSAL");
     }
     assert!(
         refusals > CASES / 3,
@@ -763,12 +773,12 @@ fn non_finite_or_out_of_range_numeric_flags_are_argument_errors() {
     assert_eq!(cases, 18);
 }
 
-/// The overflow domain (bd-9ss), mixed with ordinary values: rvl refuses with
-/// E_NUMERIC_OVERFLOW exactly when, walking the cells in key then header order, a difference or
-/// the running total of contributions is not finite; otherwise it never says NO_REAL_CHANGE
-/// while a pair differs by more than the tolerance. No case may panic.
+/// The former f64-overflow domain, mixed with ordinary values: exact report values make every
+/// finite input difference a verdict rather than an E_NUMERIC_OVERFLOW refusal. The generated
+/// f64 calculation still identifies the old overflow cases, and those cases are planted negatives
+/// against the old behavior. No case may panic.
 #[test]
-fn overflow_is_refused_exactly_when_a_delta_or_the_total_leaves_f64() {
+fn finite_input_overflow_is_answered_exactly_not_refused() {
     const SEED: u64 = 0xB003;
     const CASES: usize = 200;
     const VALUES: &[&str] = &[
@@ -836,35 +846,44 @@ fn overflow_is_refused_exactly_when_a_delta_or_the_total_leaves_f64() {
             "{context}: {}",
             run.stderr
         );
-        let value = verdict(&run, &context);
-        let code = value["refusal"]["code"].as_str().unwrap_or("");
+        let outcome = json_string_field(&run.stdout, "outcome").unwrap_or("");
+        let code = json_string_field(&run.stdout, "code").unwrap_or("");
         if overflow {
             assert_eq!(
-                code, "E_NUMERIC_OVERFLOW",
-                "{context} {extra:?}\n{old}{new}{value}"
+                run.code,
+                Some(1),
+                "{context} {extra:?}\n{old}{new}{}",
+                run.stdout
+            );
+            assert_eq!(outcome, "REAL_CHANGE", "{context}\n{}", run.stdout);
+            assert_ne!(code, "E_NUMERIC_OVERFLOW", "{context}\n{}", run.stdout);
+            assert!(
+                run.stdout.contains("\"total_change\":"),
+                "{context}\n{}",
+                run.stdout
             );
             overflowed += 1;
         } else {
-            assert_ne!(code, "E_NUMERIC_OVERFLOW", "{context}\n{old}{new}{value}");
+            assert_ne!(
+                code, "E_NUMERIC_OVERFLOW",
+                "{context}\n{old}{new}{}",
+                run.stdout
+            );
             if differs {
                 assert_ne!(
-                    value["outcome"], "NO_REAL_CHANGE",
-                    "{context}\n{old}{new}{value}"
+                    outcome, "NO_REAL_CHANGE",
+                    "{context}\n{old}{new}{}",
+                    run.stdout
                 );
                 verdicts += 1;
             } else {
                 assert_eq!(
-                    value["outcome"], "NO_REAL_CHANGE",
-                    "{context}\n{old}{new}{value}"
+                    outcome, "NO_REAL_CHANGE",
+                    "{context}\n{old}{new}{}",
+                    run.stdout
                 );
                 unchanged += 1;
             }
-            assert!(
-                value["metrics"]["total_change"]
-                    .as_f64()
-                    .is_some_and(f64::is_finite),
-                "{context}: {value}"
-            );
         }
     }
     assert!(

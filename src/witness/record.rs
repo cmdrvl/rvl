@@ -1,5 +1,5 @@
+use cmdrvl_core::exact_decimal::ExactDecimal;
 use cmdrvl_core::hash::{Algorithm, hash_bytes as prefixed_hash};
-use cmdrvl_core::sorted_compact;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::args::Args;
@@ -32,10 +32,12 @@ pub struct WitnessInput {
 ///
 /// serde_json does NOT sort keys when serializing structs directly — it
 /// preserves declaration order. We roundtrip through `serde_json::Value` and
-/// write it with `cmdrvl_core::sorted_compact`, which sorts every object
-/// explicitly. Do not rely on `Map` being a `BTreeMap`: that is a cargo-feature
-/// accident (`preserve_order`, which a dependency such as cmdrvl-tabular enables
-/// for the whole build, turns it into insertion order). This is not RFC 8785:
+/// sort every object explicitly here. The two CLI decimal parameters are
+/// replaced with their original normalized tokens when present, because a
+/// serde_json `f64` cannot retain high-precision tolerance or threshold text.
+/// Do not rely on `Map` being a `BTreeMap`: that is a cargo-feature accident
+/// (`preserve_order`, which a dependency such as cmdrvl-tabular enables for the
+/// whole build, turns it into insertion order). This is not RFC 8785:
 /// `cmdrvl_core::jcs` writes other bytes and would change record ids.
 ///
 /// This function is the ONLY serialization path for witness records. Both
@@ -43,7 +45,90 @@ pub struct WitnessInput {
 /// `hash(line_with_id_blanked) == record.id` always holds.
 pub fn canonical_json(record: &WitnessRecord) -> String {
     let value = serde_json::to_value(record).expect("WitnessRecord is always serializable");
-    sorted_compact::to_string(&value)
+    let threshold = cli_decimal_token("--threshold");
+    let tolerance = cli_decimal_token("--tolerance");
+    let mut output = String::new();
+    write_canonical_value(
+        &value,
+        &mut output,
+        threshold.as_deref(),
+        tolerance.as_deref(),
+        false,
+    );
+    output
+}
+
+fn cli_decimal_token(name: &str) -> Option<String> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    for (index, arg) in args.iter().enumerate() {
+        let text = arg.to_string_lossy();
+        if let Some(value) = text.strip_prefix(&format!("{name}="))
+            && let Ok(parsed) = ExactDecimal::parse(value)
+        {
+            return Some(crate::numeric::exact::to_rvl_output_string(&parsed));
+        }
+        if text == name
+            && let Some(value) = args.get(index + 1).and_then(|arg| arg.to_str())
+            && let Ok(parsed) = ExactDecimal::parse(value)
+        {
+            return Some(crate::numeric::exact::to_rvl_output_string(&parsed));
+        }
+    }
+    None
+}
+
+fn write_canonical_value(
+    value: &serde_json::Value,
+    output: &mut String,
+    threshold: Option<&str>,
+    tolerance: Option<&str>,
+    in_params: bool,
+) {
+    match value {
+        serde_json::Value::Null => output.push_str("null"),
+        serde_json::Value::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
+        serde_json::Value::Number(value) => output.push_str(&value.to_string()),
+        serde_json::Value::String(value) => {
+            output.push_str(&serde_json::to_string(value).expect("JSON string is serializable"));
+        }
+        serde_json::Value::Array(values) => {
+            output.push('[');
+            for (index, value) in values.iter().enumerate() {
+                if index != 0 {
+                    output.push(',');
+                }
+                write_canonical_value(value, output, threshold, tolerance, false);
+            }
+            output.push(']');
+        }
+        serde_json::Value::Object(values) => {
+            output.push('{');
+            let mut entries: Vec<_> = values.iter().collect();
+            entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+            for (index, (key, value)) in entries.into_iter().enumerate() {
+                if index != 0 {
+                    output.push(',');
+                }
+                output.push_str(&serde_json::to_string(key).expect("JSON key is serializable"));
+                output.push(':');
+                let exact = if in_params {
+                    match key.as_str() {
+                        "threshold" => threshold,
+                        "tolerance" => tolerance,
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(exact) = exact {
+                    output.push_str(exact);
+                } else {
+                    write_canonical_value(value, output, threshold, tolerance, key == "params");
+                }
+            }
+            output.push('}');
+        }
+    }
 }
 
 impl WitnessRecord {

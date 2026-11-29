@@ -11,8 +11,8 @@ pub enum CoverageDecision {
     Diffuse { top_k_coverage: f64 },
     /// Smallest prefix reaching threshold.
     Explainable { cutoff: usize, coverage: f64 },
-    /// A total is not a finite number, so there is no verdict (`E_NUMERIC_OVERFLOW`). This is
-    /// never `NoChange`: finite inputs whose differences or sum exceed the f64 range did change.
+    /// A legacy f64 total is not finite, so the legacy path has no verdict
+    /// (`E_NUMERIC_OVERFLOW`). The exact-decimal CLI path does not use this variant.
     Overflow,
 }
 
@@ -32,8 +32,8 @@ pub fn evaluate_coverage(
         return CoverageDecision::NoChange;
     }
 
-    // Summed in a different order than `total_change` (a descending subset), so check it too:
-    // at the edge of the f64 range one order can overflow where the other did not.
+    // Summed in a different order than `total_change` (a descending subset), so check it too in
+    // this legacy f64 helper; the exact-decimal CLI path performs this arithmetic exactly.
     let top_k_total: f64 = contributions_desc.iter().copied().sum();
     if !top_k_total.is_finite() {
         return CoverageDecision::Overflow;

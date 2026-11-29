@@ -57,9 +57,14 @@ fn assert_not_a_false_no_change(old: &str, new: &str) -> Result<(), String> {
             String::from_utf8_lossy(&output.stdout)
         ));
     }
-    let value: Value = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
-    if value["outcome"] == "NO_REAL_CHANGE" {
-        return Err(format!("NO_REAL_CHANGE: {value}"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if stdout.contains("\"outcome\":\"NO_REAL_CHANGE\"") {
+        return Err(format!("NO_REAL_CHANGE: {stdout}"));
+    }
+    if !stdout.contains("\"outcome\":\"REAL_CHANGE\"")
+        && !stdout.contains("\"outcome\":\"REFUSAL\"")
+    {
+        return Err(format!("missing verdict: {stdout}"));
     }
     Ok(())
 }
@@ -241,59 +246,58 @@ fn ties_across_rows_and_columns_follow_row_id_then_column_bytes() {
     }
 }
 
-// ── bd-9ss: the chosen behaviour is a typed refusal, E_NUMERIC_OVERFLOW ──
+// ── exact report values replace the former f64-output overflow refusal ──
 
-fn refusal(old: &str, new: &str, args: &[&str]) -> Value {
+fn real_change(old: &str, new: &str, args: &[&str]) -> String {
     let scratch = Scratch::new("refusal");
     let output = rvl(&scratch.0, old, new, args);
-    let value: Value = serde_json::from_slice(&output.stdout).expect("json");
-    assert_eq!(output.status.code(), Some(2), "{args:?}: {value}");
-    assert_eq!(value["outcome"], "REFUSAL", "{args:?}: {value}");
-    assert_eq!(
-        value["refusal"]["code"], "E_NUMERIC_OVERFLOW",
-        "{args:?}: {value}"
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
-    // No number computed from the overflow is ever printed.
-    assert!(value["metrics"]["total_change"].is_null(), "{value}");
-    assert!(value["metrics"]["max_abs_delta"].is_null(), "{value}");
-    assert!(value["metrics"]["top_k_coverage"].is_null(), "{value}");
+    let expected_code = if args.contains(&"--exit-zero-on-change") {
+        Some(0)
+    } else {
+        Some(1)
+    };
+    assert_eq!(output.status.code(), expected_code, "{args:?}: {text}");
     assert!(
-        value["counts"]["numeric_cells_changed"].is_null(),
-        "{value}"
+        text.contains("\"outcome\":\"REAL_CHANGE\""),
+        "{args:?}: {text}"
     );
-    assert_eq!(value["contributors"], serde_json::json!([]), "{value}");
-    value
+    assert!(!text.contains("E_NUMERIC_OVERFLOW"), "{args:?}: {text}");
+    text
 }
 
 #[test]
-fn a_delta_overflow_names_the_quantity_column_and_key() {
-    let value = refusal(
+fn a_delta_overflow_is_reported_as_an_exact_real_change() {
+    let text = real_change(
         "id,v\nk,1e308\n",
         "id,v\nk,-1e308\n",
         &["--key", "id", "--explicit"],
     );
-    let detail = &value["refusal"]["detail"];
-    assert_eq!(detail["quantity"], "delta", "{value}");
-    assert_eq!(detail["column"], "u8:v");
-    assert_eq!(detail["key"], "u8:k");
-    assert_eq!(detail["key_values"], serde_json::json!(["u8:k"]));
+    assert!(text.contains("\"delta\":-2e+308"), "{text}");
+    assert!(text.contains("\"total_change\":2e+308"), "{text}");
 }
 
 #[test]
-fn a_sum_overflow_names_the_cell_that_pushed_the_total_over() {
-    let value = refusal(
+fn a_sum_overflow_is_reported_as_an_exact_real_change() {
+    let text = real_change(
         "id,v\na,0\nb,0\nc,0\n",
         "id,v\na,1e308\nb,1e308\nc,1\n",
         &["--key", "id", "--explicit"],
     );
-    let detail = &value["refusal"]["detail"];
-    assert_eq!(detail["quantity"], "total_change", "{value}");
-    assert_eq!(detail["key"], "u8:b", "{value}");
+    assert!(
+        text.contains("\"total_change\":2.") && text.contains("e+308"),
+        "{text}"
+    );
+    assert!(text.contains("\"contribution\":1e+308"), "{text}");
 }
 
 /// Every alignment and output mode, including a tolerance as large as the CLI accepts.
 #[test]
-fn every_mode_refuses_an_overflow() {
+fn every_mode_answers_an_overflowing_f64_value() {
     let (old, new) = ("id,v\nk,1e308\n", "id,v\nk,-1e308\n");
     for extra in [
         &["--key", "id"][..],
@@ -305,18 +309,26 @@ fn every_mode_refuses_an_overflow() {
         &["--key", "id", "--tolerance", "1.7976931348623157e308"][..],
         &["--key", "id", "--threshold", "0.01"][..],
     ] {
-        refusal(old, new, extra);
+        let text = real_change(old, new, extra);
+        assert!(
+            text.contains("\"total_change\":2e+308"),
+            "{extra:?}: {text}"
+        );
     }
-    // The same through the audit path with a limit smaller than the change count: overflow wins
-    // over E_AUDIT_LIMIT, which would report an infinite total.
-    refusal(
+    // The independent audit limit still refuses; it is no longer masked by a numeric overflow.
+    let scratch = Scratch::new("audit-limit");
+    let output = rvl(
+        &scratch.0,
         "id,v\na,0\nb,0\n",
         "id,v\na,1e308\nb,1e308\n",
         &["--key", "id", "--exhaustive", "--max-audit-changes", "1"],
     );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(output.status.code(), Some(2), "{value}");
+    assert_eq!(value["refusal"]["code"], "E_AUDIT_LIMIT", "{value}");
     // Row-order alignment with nothing reordered.
-    let value = refusal("v,w\n1e308,1\n0,2\n", "v,w\n-1e308,1\n0,2\n", &[]);
-    assert_eq!(value["refusal"]["detail"]["record"], 1, "{value}");
+    let text = real_change("v,w\n1e308,1\n0,2\n", "v,w\n-1e308,1\n0,2\n", &[]);
+    assert!(text.contains("\"total_change\":2e+308"), "{text}");
 }
 
 /// A reordered row-order file is told to use --key first: the overflow comes from misalignment.
@@ -380,7 +392,7 @@ fn finite_results_near_the_edge_still_get_a_verdict() {
 /// human output; markers are ordinal refs, or keyed HMAC known answers computed with openssl
 /// (`COLCANARY`, and the length-framed key `KEYCANARY-77`, key `0123456789abcdef`).
 #[test]
-fn the_overflow_refusal_is_redacted_unless_explicit() {
+fn exact_overflow_values_are_redacted_unless_explicit() {
     let old = "id,COLCANARY\nKEYCANARY-77,1e308\n";
     let new = "id,COLCANARY\nKEYCANARY-77,-1e308\n";
     let scratch = Scratch::new("redaction");
@@ -398,7 +410,7 @@ fn the_overflow_refusal_is_redacted_unless_explicit() {
             command.env("RVL_REDACTION_KEY", key);
         }
         let output = command.output().expect("run rvl");
-        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.status.code(), Some(1));
         format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),

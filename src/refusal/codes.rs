@@ -135,7 +135,7 @@ impl RefusalCode {
             RefusalCode::InputFormat => "input could not be read in its file format",
             RefusalCode::RedactionKeyInvalid => "RVL_REDACTION_KEY is empty or too short",
             RefusalCode::NumericOverflow => {
-                "numeric overflow: a difference or total is too large to compute"
+                "numeric overflow: the bounded exact-decimal contract was exceeded"
             }
         }
     }

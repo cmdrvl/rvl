@@ -141,8 +141,8 @@ Value rules
 - Numeric parsing ASCII-trims the cell.
 - Missing tokens (after ASCII-trim; ASCII case-insensitive for letter tokens): empty string, `-`, `NA`, `N/A`, `NULL`, `NAN`, `NONE`
 - Missing-token matching runs before numeric parsing.
-- Numeric values must parse as **finite** `f64` (no `NaN`, no +/-inf).
-- Precision note: `f64` is exact for integers up to 2^53 (~9e15). Above that, unit precision can be lost; set `--tolerance` accordingly or pre-scale to integers.
+- Decimal numeric values are parsed from their original tokens into the bounded exact-decimal contract (no `NaN`, no +/-inf spellings).
+- Exact decimal arithmetic preserves distinct values beyond the old `f64` precision range. Tokens or operations beyond the core coefficient, exponent, or scale bounds refuse with `E_NUMERIC_OVERFLOW` rather than falling back to `f64`.
 
 Accepted numeric formats (v0) (finance-friendly, still deterministic)
 - Plain: `123`, `-123`, `123.45`, `-123.45`, `1e6`, `-1.2E-3`
@@ -341,10 +341,10 @@ Streaming strategy (blazing fast)
 - Maintain `total_change` (sum of contributions across all aligned cells in common numeric columns).
 - Maintain a min-heap of the top `MAX_CONTRIBUTORS` contributors by contribution.
 
-Overflow gate (before any verdict)
-- Finite inputs can still give a non-finite result: `new - old` for one cell, or the sum of contributions (`total_change`, or the top-25 sum), can exceed the f64 range.
-- That is never a verdict: REFUSAL (`E_NUMERIC_OVERFLOW`), in every alignment and output mode. It is never NO REAL CHANGE, and no non-finite number is ever printed as a metric.
-- `detail`: `quantity` (`delta` | `total_change`) plus the column and key (or data row) of the first cell, in observation order, at which it happened; redacted unless `--explicit`.
+Exact-decimal bounds (before any verdict)
+- Decimal inputs and arithmetic are evaluated with the bounded exact-decimal contract, so a finite decimal difference or sum may exceed the old `f64` range without becoming non-finite.
+- Values outside the core coefficient, exponent, or scale bounds are REFUSAL (`E_NUMERIC_OVERFLOW`), in every alignment and output mode. This refusal is about the exact-decimal bound, not the `f64` range, and no rounded fallback is printed.
+- `detail`: `quantity` (`input` | `delta` | `total_change`) plus the column and key (or data row) of the first bounded operation, in observation order, at which it happened; redacted unless `--explicit`.
 
 Decision
 - If `total_change == 0` => NO REAL CHANGE
@@ -353,7 +353,7 @@ Decision
   - Else REAL CHANGE and print the smallest prefix of sorted contributors whose cumulative coverage >= threshold
 
 Row-order gate
-- In row-order mode, if shuffle-detection detects a reorder under a perfect key candidate, emit `E_NEED_KEY` before emitting REAL CHANGE or `E_DIFFUSE` (and before `E_NUMERIC_OVERFLOW`: misaligned rows are the likelier cause of an overflow there).
+- In row-order mode, if shuffle-detection detects a reorder under a perfect key candidate, emit `E_NEED_KEY` before emitting REAL CHANGE or `E_DIFFUSE` (and before an exact-decimal-bound `E_NUMERIC_OVERFLOW`).
 
 No models. No probabilistic scoring. Just arithmetic + a hard readability cap.
 
@@ -469,7 +469,7 @@ Top-level shape (v0)
 - `columns_old_only` / `columns_new_only` refer to columns present only in the old/new file (after header normalization).
 - `numeric_cells_checked = rows_aligned * numeric_columns` when both are known; otherwise null. `numeric_cells_changed` counts cells with `abs(delta) > tolerance` when computed.
 - For `E_NEED_KEY`, `numeric_cells_checked` and `numeric_cells_changed` must be null (avoid reporting row-order diffs when a reorder is detected).
-- `metrics`: `{ total_change, max_abs_delta, top_k_coverage }` (floats; fields may be null on REFUSAL if not computed)
+- `metrics`: `{ total_change, max_abs_delta, top_k_coverage }` (the first two are normalized exact-decimal JSON numbers; `top_k_coverage` is a display-only ratio; fields may be null on REFUSAL if not computed)
   - `total_change` is sum of contributions after tolerance (L1 distance over common numeric cells)
   - `max_abs_delta` is maximum `abs(delta)` observed (pre-zeroing)
   - `top_k_coverage` is coverage of the top `MAX_CONTRIBUTORS` contributors (null when `total_change` is null or `0`)
@@ -479,7 +479,7 @@ Top-level shape (v0)
   - each: `{ row_id, row_key?, column, old, new, delta, contribution, share, cumulative_share }`
   - `row_id` and `column` use identifier encoding for JSON (`u8:<...>` or `hex:<...>`). For a composite key, `row_id` is the display-compatible joined label.
   - In key mode, `row_key` is the authoritative ordered array of independently encoded key values (including for a single-column key). It is omitted in row-order mode.
-  - `old/new/delta/contribution/share/cumulative_share` are JSON numbers (finite).
+  - `old/new/delta/contribution` are normalized exact-decimal JSON numbers; `share/cumulative_share` are bounded display-only ratios.
   - `share = contribution / total_change`; `cumulative_share` is the running sum of `share` in contributor order.
 - `refusal`: `null` unless REFUSAL
   - `{ code, message, detail }`
@@ -505,7 +505,7 @@ Keep these coarse and stable:
 - `E_NO_NUMERIC`: no numeric overlap after filtering
 - `E_MISSINGNESS`: numeric value vs missing token (cannot compute)
 - `E_DIFFUSE`: top `MAX_CONTRIBUTORS` cannot reach `threshold`
-- `E_NUMERIC_OVERFLOW`: finite inputs whose difference or total exceeds the f64 range (no verdict)
+- `E_NUMERIC_OVERFLOW`: an input or exact-decimal operation exceeds the core's bounded coefficient, exponent, or scale contract (no verdict)
 
 ### Domain-agnostic non-numeric mode
 

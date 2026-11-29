@@ -296,7 +296,7 @@ fn render_example_line(detail: &RefusalDetail, old_name: &str, new_name: &str) -
             if let Some(column) = column {
                 place.push_str(&format!(" column \"{}\"", detail.data_ident_human(column)));
             }
-            format!("Example: {what} exceeds the f64 range{place}.")
+            format!("Example: {what} exceeds the bounded exact-decimal range{place}.")
         }
         RefusalKind::AuditLimit {
             changed_cells,

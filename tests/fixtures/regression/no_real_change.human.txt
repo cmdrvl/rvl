@@ -11,5 +11,5 @@ Dialect(new): delimiter=, quote=" escape=none
 Ranking: abs(delta) (unscaled)
 Settings: threshold=95.0% tolerance=1e-9
 
-Max abs delta: 0 (<= tolerance 1e-9).
+Max abs delta: 0.0 (<= tolerance 1e-9).
 No numeric deltas above tolerance in common numeric columns.

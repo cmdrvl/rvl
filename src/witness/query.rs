@@ -105,11 +105,8 @@ pub fn format_records_human(records: &[WitnessRecord]) -> String {
 
 /// Format multiple records as a JSON array.
 pub fn format_records_json(records: &[WitnessRecord]) -> String {
-    let values: Vec<serde_json::Value> = records
-        .iter()
-        .map(|r| serde_json::to_value(r).expect("WitnessRecord is always serializable"))
-        .collect();
-    serde_json::to_string(&values).expect("Vec<Value> is always serializable")
+    let records = records.iter().map(canonical_json).collect::<Vec<_>>();
+    format!("[{}]", records.join(","))
 }
 
 /// Format a count in human-readable form.
