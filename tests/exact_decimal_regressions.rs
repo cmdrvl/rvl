@@ -178,8 +178,25 @@ fn human_explicit_preserves_exact_decimal_values() {
     assert_eq!(output.status.code(), Some(1), "stderr: {:?}", output.stderr);
     let report = String::from_utf8(output.stdout).expect("human output");
     assert!(report.contains("985085759598861.85"), "{report}");
-    assert!(report.contains("985085759598861.95"), "{report}");
+    assert!(report.contains("985,085,759,598,861.95"), "{report}");
     assert!(!report.contains("(985085759598861.9 -> 862"), "{report}");
+}
+
+#[test]
+fn human_exact_values_match_released_format_when_digits_are_exact() {
+    let output = run_pair(
+        "id,k4.a\n1,-896.5\n",
+        "id,k4.a\n1,-4982.5\n",
+        &["--no-witness", "--explicit"],
+    );
+    assert_eq!(output.status.code(), Some(1), "stderr: {:?}", output.stderr);
+    let actual = String::from_utf8(output.stdout).expect("human output");
+    let expected =
+        include_str!("fixtures/regression/released_exact_human.txt").trim_end_matches('\n');
+    assert_eq!(
+        actual, expected,
+        "human output drifted from released formatting"
+    );
 }
 
 #[test]

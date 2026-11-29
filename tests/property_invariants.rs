@@ -723,10 +723,17 @@ fn nan_and_non_finite_tokens_refuse_or_are_missing_never_a_false_no_change() {
                     "{context}: {}",
                     run.stdout
                 );
-                if let Ok(value) = serde_json::from_str::<Value>(&run.stdout) {
-                    let total = value["metrics"]["total_change"].as_f64();
-                    assert!(total.is_some_and(f64::is_finite), "{context}: {value}");
-                }
+                let parsed = serde_json::from_str::<Value>(&run.stdout);
+                assert!(
+                    parsed.is_ok(),
+                    "{context}: finite report did not parse: {parsed:?}: {}",
+                    run.stdout
+                );
+                let value = parsed.unwrap_or(Value::Null);
+                let total = value["metrics"]["total_change"].as_f64();
+                assert!(total.is_some(), "{context}: missing finite total: {value}");
+                let total = total.unwrap_or(f64::NAN);
+                assert!(total.is_finite(), "{context}: {value}");
             }
         }
         refusals += usize::from(outcome == "REFUSAL");

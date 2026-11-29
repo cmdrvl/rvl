@@ -1,6 +1,7 @@
 // Human NO REAL CHANGE body formatting (bd-7eg)
 
 use crate::format::numbers::format_float_shortest;
+use crate::output::human::real_change::format_exact_human_value;
 
 #[derive(Debug, Clone, Copy)]
 pub struct NoRealBody {
@@ -23,7 +24,8 @@ pub(crate) fn render_no_real_body_exact(max_abs_delta: &str, tolerance: &str) ->
     vec![
         format!(
             "Max abs delta: {} (<= tolerance {}).",
-            max_abs_delta, tolerance
+            format_exact_human_value(max_abs_delta),
+            format_exact_human_value(tolerance)
         ),
         "No numeric deltas above tolerance in common numeric columns.".to_string(),
     ]

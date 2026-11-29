@@ -43,6 +43,7 @@ pub(crate) struct ExactRealChangeColumnChange {
     pub(crate) label: String,
     pub(crate) changed_cells: u64,
     pub(crate) max_abs_delta: Option<String>,
+    pub(crate) legacy_max_abs_delta: Option<f64>,
 }
 
 pub(crate) struct ExactRealChangeBody<'a> {
@@ -214,9 +215,9 @@ pub(crate) fn render_real_change_body_exact(ctx: &ExactRealChangeBody<'_>) -> Ve
                 "{}. {}  {}  ({} -> {})",
                 idx + 1,
                 contributor.label,
-                format_exact_delta(&contributor.delta),
-                format_exact_value(&contributor.old),
-                format_exact_value(&contributor.new)
+                format_exact_delta(&contributor.old, &contributor.new, &contributor.delta),
+                format_exact_human_value(&contributor.old),
+                format_exact_human_value(&contributor.new)
             ));
         } else {
             let direction = if contributor.share > 0.0 { "+" } else { "~" };
@@ -242,7 +243,12 @@ pub(crate) fn render_real_change_body_exact(ctx: &ExactRealChangeBody<'_>) -> Ve
                 let largest = column
                     .max_abs_delta
                     .as_deref()
-                    .map(format_exact_value)
+                    .map(|value| {
+                        format_exact_human_value_with_release_style(
+                            value,
+                            column.legacy_max_abs_delta.map(format_value),
+                        )
+                    })
                     .unwrap_or_else(|| "0".to_string());
                 lines.push(format!(
                     "{}. {}: {} changed {} (largest abs delta {})",
@@ -312,7 +318,7 @@ fn format_value(value: f64) -> String {
     format_float_shortest(value)
 }
 
-fn format_exact_value(value: &str) -> String {
+pub(crate) fn format_exact_human_value(value: &str) -> String {
     let parsed = ExactDecimal::parse(value);
     let normalized = parsed
         .as_ref()
@@ -321,38 +327,167 @@ fn format_exact_value(value: &str) -> String {
     if normalized.starts_with("-0") {
         return normalized;
     }
-    if let Ok(parsed) = parsed
-        && let Ok(legacy) = to_output_f64(&parsed)
-        && ExactDecimal::parse(&legacy.to_string()).is_ok_and(|roundtrip| roundtrip == parsed)
-    {
-        return format_value(legacy);
+    let released = parsed.as_ref().ok().and_then(|exact| {
+        to_output_f64(exact).ok().map(|legacy| {
+            let released = format_value(legacy);
+            let exact_roundtrips =
+                ExactDecimal::parse(&legacy.to_string()).is_ok_and(|roundtrip| roundtrip == *exact);
+            (released, exact_roundtrips)
+        })
+    });
+    if let Some((released, true)) = &released {
+        return released.clone();
     }
-    let (sign, unsigned) = match normalized.strip_prefix('-') {
+    format_exact_human_value_with_release_style(
+        &normalized,
+        released.as_ref().map(|(text, _)| text.clone()),
+    )
+}
+
+fn format_exact_human_value_with_release_style(
+    normalized: &str,
+    released: Option<String>,
+) -> String {
+    if normalized.starts_with("-0") {
+        return normalized.to_owned();
+    }
+    let styled = style_exact_decimal(normalized, released.as_deref());
+    let (sign, unsigned) = match styled.strip_prefix('-') {
         Some(unsigned) => ("-", unsigned),
-        None => ("", normalized.as_str()),
+        None => ("", styled.as_str()),
     };
-    if unsigned.contains('.') || unsigned.contains('e') {
+    if unsigned.contains('e') {
         return format!("{sign}{unsigned}");
     }
-    let mut grouped = String::with_capacity(unsigned.len() + unsigned.len() / 3);
-    for (index, byte) in unsigned.bytes().rev().enumerate() {
+    let group_integer = released.as_deref().is_some_and(|text| text.contains(','));
+    if !group_integer {
+        return format!("{sign}{unsigned}");
+    }
+    let (integer, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let mut grouped = String::with_capacity(integer.len() + integer.len() / 3);
+    for (index, byte) in integer.bytes().rev().enumerate() {
         if index != 0 && index % 3 == 0 {
             grouped.push(',');
         }
         grouped.push(byte as char);
     }
-    format!("{sign}{}", grouped.chars().rev().collect::<String>())
+    let grouped = grouped.chars().rev().collect::<String>();
+    if fraction.is_empty() {
+        format!("{sign}{grouped}")
+    } else {
+        format!("{sign}{grouped}.{fraction}")
+    }
 }
 
-fn format_exact_delta(value: &str) -> String {
-    let normalized = ExactDecimal::parse(value)
-        .map(|value| value.to_normalized_string())
+fn format_exact_delta(old: &str, new: &str, value: &str) -> String {
+    let parsed = ExactDecimal::parse(value);
+    let normalized = parsed
+        .as_ref()
+        .map(ExactDecimal::to_normalized_string)
         .unwrap_or_else(|_| value.to_owned());
+    let released = ExactDecimal::parse(new)
+        .ok()
+        .and_then(|new| to_output_f64(&new).ok())
+        .zip(
+            ExactDecimal::parse(old)
+                .ok()
+                .and_then(|old| to_output_f64(&old).ok()),
+        )
+        .map(|(new, old)| new - old)
+        .filter(|delta| delta.is_finite() && *delta != 0.0)
+        .map(format_delta)
+        .or_else(|| {
+            parsed
+                .as_ref()
+                .ok()
+                .and_then(|exact| to_output_f64(exact).ok())
+                .map(format_delta)
+        });
+    let normalized = style_exact_decimal(&normalized, released.as_deref());
     if normalized.starts_with('-') {
-        format_exact_value(&normalized)
+        format!("-{}", normalized.trim_start_matches('-'))
     } else {
-        format!("+{}", format_exact_value(&normalized))
+        format!("+{normalized}")
     }
+}
+
+fn style_exact_decimal(normalized: &str, released: Option<&str>) -> String {
+    let Some(released) = released else {
+        return normalized.to_owned();
+    };
+    let mut styled = match (normalized.contains('e'), released.contains('e')) {
+        (true, false) => expand_scientific(normalized),
+        (false, true) => scientific_from_plain(normalized),
+        _ => normalized.to_owned(),
+    };
+    if released.contains('e')
+        && released
+            .split_once('e')
+            .is_some_and(|(mantissa, _)| mantissa.contains('.'))
+        && styled
+            .split_once('e')
+            .is_some_and(|(mantissa, _)| !mantissa.contains('.'))
+        && let Some((mantissa, exponent)) = styled.split_once('e')
+    {
+        styled = format!("{mantissa}.0e{exponent}");
+    }
+    if !released.contains('.')
+        && !released.contains('e')
+        && let Some((integer, fraction)) = styled.split_once('.')
+        && fraction.chars().all(|digit| digit == '0')
+    {
+        return integer.to_owned();
+    }
+    styled
+}
+
+fn expand_scientific(value: &str) -> String {
+    let Some((mantissa, exponent)) = value.split_once('e') else {
+        return value.to_owned();
+    };
+    let exponent = match exponent.parse::<i32>() {
+        Ok(exponent) => exponent,
+        Err(_) => return value.to_owned(),
+    };
+    let (sign, unsigned) = match mantissa.strip_prefix('-') {
+        Some(unsigned) => ("-", unsigned),
+        None => ("", mantissa),
+    };
+    let (integer, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let digits = format!("{integer}{fraction}");
+    let point = integer.len() as i32 + exponent;
+    if point <= 0 {
+        format!("{sign}0.{}{}", "0".repeat((-point) as usize), digits)
+    } else if point >= digits.len() as i32 {
+        format!(
+            "{sign}{}{}",
+            digits,
+            "0".repeat((point as usize) - digits.len())
+        )
+    } else {
+        let point = point as usize;
+        format!("{sign}{}.{}", &digits[..point], &digits[point..])
+    }
+}
+
+fn scientific_from_plain(value: &str) -> String {
+    let (sign, unsigned) = match value.strip_prefix('-') {
+        Some(unsigned) => ("-", unsigned),
+        None => ("", value),
+    };
+    let (integer, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let digits = format!("{integer}{fraction}");
+    let Some(first) = digits.bytes().position(|digit| digit != b'0') else {
+        return "0".to_owned();
+    };
+    let exponent = integer.len() as i32 - first as i32 - 1;
+    let significant = digits[first..].trim_end_matches('0');
+    let mantissa = if significant.len() == 1 {
+        significant.to_owned()
+    } else {
+        format!("{}.{}", &significant[..1], &significant[1..])
+    };
+    format!("{sign}{mantissa}e{exponent}")
 }
 
 #[cfg(test)]

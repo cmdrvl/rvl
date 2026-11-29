@@ -47,7 +47,9 @@ use crate::numeric::columns::{
     ColumnIntersection, ColumnTypingError, Side as ColumnSide, TypedRecord,
     detect_numeric_columns_with, intersect_headers,
 };
-use crate::numeric::exact::{CoverageDecision, abs_diff, checked_add, evaluate_coverage};
+use crate::numeric::exact::{
+    CoverageDecision, abs_diff, checked_add, evaluate_coverage, to_output_f64,
+};
 use crate::numeric::missing::is_missing_token;
 use crate::numeric::parse::parse_numeric;
 use crate::output::human::header::{
@@ -2823,6 +2825,7 @@ fn build_exact_human_column_changes(
             max_abs_delta: explicit.then_some(crate::numeric::exact::to_rvl_output_string(
                 &stats.max_abs_delta,
             )),
+            legacy_max_abs_delta: explicit.then_some(stats.legacy_max_abs_delta).flatten(),
         })
         .collect()
 }
@@ -3584,6 +3587,7 @@ struct ExactContribution {
 struct ColumnChangeStats {
     changed_cells: u64,
     max_abs_delta: ExactDecimal,
+    legacy_max_abs_delta: Option<f64>,
 }
 
 impl Default for ColumnChangeStats {
@@ -3591,6 +3595,7 @@ impl Default for ColumnChangeStats {
         Self {
             changed_cells: 0,
             max_abs_delta: ExactDecimal::parse("0").expect("zero decimal"),
+            legacy_max_abs_delta: None,
         }
     }
 }
@@ -3599,11 +3604,19 @@ fn record_column_change(
     stats: &mut BTreeMap<Vec<u8>, ColumnChangeStats>,
     column: &[u8],
     delta: &ExactDecimal,
+    legacy_delta: Option<f64>,
 ) {
     let entry = stats.entry(column.to_vec()).or_default();
     entry.changed_cells += 1;
     if delta > &entry.max_abs_delta {
         entry.max_abs_delta = delta.clone();
+    }
+    if let Some(legacy_delta) = legacy_delta
+        && entry
+            .legacy_max_abs_delta
+            .is_none_or(|current| legacy_delta > current)
+    {
+        entry.legacy_max_abs_delta = Some(legacy_delta);
     }
 }
 
@@ -3665,7 +3678,12 @@ impl ExactAccumulator<'_> {
         *self.last_contributing_cell = Some(id.clone());
 
         *self.numeric_cells_changed = self.numeric_cells_changed.saturating_add(1);
-        record_column_change(self.column_change_stats, &id.column, &abs);
+        let legacy_abs_delta = to_output_f64(&old)
+            .ok()
+            .zip(to_output_f64(&new).ok())
+            .map(|(old, new)| (new - old).abs())
+            .filter(|value| value.is_finite());
+        record_column_change(self.column_change_stats, &id.column, &abs, legacy_abs_delta);
         if exhaustive && *self.numeric_cells_changed <= max_audit_changes {
             self.exhaustive_details.push(ContributionDetail {
                 id: id.clone(),
