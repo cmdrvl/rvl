@@ -27,8 +27,10 @@ cmdrvl-core = { git = "https://github.com/cmdrvl/core", rev = "b586ad3", default
 cmdrvl-tabular = { git = "https://github.com/cmdrvl/tabular", rev = "f189e2d", optional = true }
 
 [features]
-default = ["cli", "tabular", "zstd"]
-cli = ["dep:clap"]
+default = ["cli", "native", "tabular", "zstd"]
+# Filesystem-backed lock/profile loaders used by the native CLI.
+native = []
+cli = ["dep:clap", "native"]
 tabular = ["dep:cmdrvl-tabular"]
 zstd = ["cmdrvl-tabular?/zstd"]
 

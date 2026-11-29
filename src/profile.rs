@@ -1,11 +1,18 @@
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "native")]
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "native")]
+use std::path::Path;
+use std::path::PathBuf;
 
+#[cfg(feature = "native")]
 use serde::Deserialize;
 
+#[cfg(feature = "native")]
 use crate::alignment::key_parse::parse_key_identifier;
+#[cfg(feature = "native")]
 use crate::normalize::trim::ascii_trim;
+#[cfg(feature = "native")]
 use crate::witness::hash::hash_bytes;
 
 #[derive(Debug, Clone)]
@@ -88,6 +95,7 @@ impl std::fmt::Display for ResolveError {
 
 impl std::error::Error for ResolveError {}
 
+#[cfg(feature = "native")]
 #[derive(Debug, Default)]
 struct RawProfile {
     profile_id: Option<String>,
@@ -98,6 +106,7 @@ struct RawProfile {
     column_registry: Option<String>,
 }
 
+#[cfg(feature = "native")]
 pub fn load_profile_from_path(path: &Path) -> Result<ResolvedProfile, ResolveError> {
     let selector = path.to_string_lossy().to_string();
     let raw = fs::read_to_string(path).map_err(|err| ResolveError::Invalid {
@@ -163,7 +172,7 @@ pub fn load_profile_from_path(path: &Path) -> Result<ResolvedProfile, ResolveErr
     })
 }
 
-#[cfg(feature = "cli")]
+#[cfg(all(feature = "cli", feature = "native"))]
 pub fn resolve_profile_id(selector: &str) -> Result<ResolvedProfile, ResolveError> {
     let selector_path = Path::new(selector);
     if selector_path.exists() {
@@ -236,6 +245,7 @@ pub fn render_profile_yaml_with_registry_override(
     out
 }
 
+#[cfg(feature = "native")]
 fn parse_profile_yaml(raw: &str) -> Result<RawProfile, String> {
     let mut parsed = RawProfile::default();
     let lines: Vec<&str> = raw.lines().collect();
@@ -286,6 +296,7 @@ fn parse_profile_yaml(raw: &str) -> Result<RawProfile, String> {
     Ok(parsed)
 }
 
+#[cfg(feature = "native")]
 fn parse_column_types(following_lines: &[&str]) -> (Vec<(String, String)>, usize) {
     let mut values = Vec::new();
     let mut current_column = None;
@@ -315,6 +326,7 @@ fn parse_column_types(following_lines: &[&str]) -> (Vec<(String, String)>, usize
     (values, consumed)
 }
 
+#[cfg(feature = "native")]
 fn parse_list(inline_value: &str, following_lines: &[&str]) -> (Vec<String>, usize) {
     if !inline_value.is_empty() {
         return (parse_inline_list(inline_value), 0);
@@ -339,6 +351,7 @@ fn parse_list(inline_value: &str, following_lines: &[&str]) -> (Vec<String>, usi
     (values, consumed)
 }
 
+#[cfg(feature = "native")]
 fn parse_inline_list(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     let inner = if trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -353,6 +366,7 @@ fn parse_inline_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(feature = "native")]
 fn parse_scalar(raw: &str) -> Option<String> {
     let value = raw.trim();
     if value.is_empty() {
@@ -367,10 +381,12 @@ fn parse_scalar(raw: &str) -> Option<String> {
     Some(value.to_string())
 }
 
+#[cfg(feature = "native")]
 fn strip_comment(raw: &str) -> &str {
     raw.split('#').next().unwrap_or(raw)
 }
 
+#[cfg(feature = "native")]
 fn parse_column_identifier(raw: &str) -> Option<Vec<u8>> {
     let trimmed = ascii_trim(raw.as_bytes());
     if trimmed.is_empty() {
@@ -387,6 +403,7 @@ fn parse_column_identifier(raw: &str) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(feature = "native")]
 fn parse_key_entry(raw: &str) -> Option<(Vec<u8>, String)> {
     let trimmed = ascii_trim(raw.as_bytes());
     if trimmed.is_empty() {
@@ -417,13 +434,13 @@ fn encode_profile_identifier(bytes: &[u8]) -> String {
     crate::format::ident_json::encode_identifier_json(bytes)
 }
 
-#[cfg(feature = "cli")]
+#[cfg(all(feature = "cli", feature = "native"))]
 fn is_frozen_with_id(profile: &ResolvedProfile, selector: &str) -> bool {
     matches!(profile.profile_id.as_deref(), Some(id) if id == selector)
         && profile.profile_sha256.is_some()
 }
 
-#[cfg(feature = "cli")]
+#[cfg(all(feature = "cli", feature = "native"))]
 fn resolve_profile_id_in_directory(
     selector: &str,
     directory: &Path,
@@ -462,12 +479,14 @@ fn resolve_profile_id_in_directory(
     })
 }
 
+#[cfg(feature = "native")]
 #[derive(Debug)]
 struct ColumnRegistryLoadError {
     reason: String,
     file: Option<String>,
 }
 
+#[cfg(feature = "native")]
 #[derive(Debug, Deserialize)]
 struct RawRegistryEntry {
     input: String,
@@ -477,6 +496,7 @@ struct RawRegistryEntry {
     _rule_id: String,
 }
 
+#[cfg(feature = "native")]
 fn load_column_registry(
     profile_path: &Path,
     reference: &str,
@@ -549,6 +569,7 @@ fn load_column_registry(
     })
 }
 
+#[cfg(feature = "native")]
 fn resolve_registry_path(profile_path: &Path, reference: &str) -> PathBuf {
     let registry_path = Path::new(reference);
     if registry_path.is_absolute() {
@@ -560,6 +581,7 @@ fn resolve_registry_path(profile_path: &Path, reference: &str) -> PathBuf {
         .join(registry_path)
 }
 
+#[cfg(feature = "native")]
 fn mapping_files(registry_path: &Path) -> Result<Vec<(String, PathBuf)>, ColumnRegistryLoadError> {
     let entries = fs::read_dir(registry_path).map_err(|err| ColumnRegistryLoadError {
         reason: format!("cannot read registry directory: {err}"),
@@ -591,6 +613,7 @@ fn mapping_files(registry_path: &Path) -> Result<Vec<(String, PathBuf)>, ColumnR
     Ok(files)
 }
 
+#[cfg(feature = "native")]
 fn read_registry_file(
     path: &Path,
     relative_path: &str,
@@ -601,6 +624,7 @@ fn read_registry_file(
     })
 }
 
+#[cfg(feature = "native")]
 fn parse_registry_identifier(raw: &str) -> Option<Vec<u8>> {
     let trimmed = ascii_trim(raw.as_bytes());
     if trimmed.is_empty() {
@@ -610,6 +634,7 @@ fn parse_registry_identifier(raw: &str) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(feature = "native")]
 fn registry_content_hash(files: &[ColumnRegistryFile]) -> String {
     let mut framed = Vec::new();
     for file in files {
@@ -623,7 +648,7 @@ fn registry_content_hash(files: &[ColumnRegistryFile]) -> String {
     hash_bytes(&framed)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};

@@ -34,6 +34,14 @@ Two CSV exports. 50,000 numeric cells. Your boss wants to know what changed and 
 
 ---
 
+## Library feature boundary
+
+The default `native` feature keeps filesystem-backed `LockSet::load`,
+`LockSet::verify`, and `profile::load_profile_from_path` available for the
+CLI. Disable default features for a filesystem-free comparison kernel; the
+pure `compare_bytes` API remains available, while those path entry points are
+intentionally not compiled. The `cli` feature enables `native` automatically.
+
 ## Input formats
 
 rvl reads CSV, TSV, JSONL / NDJSON, Parquet and XLSX/XLS, chosen by file extension, and the old and new files may be different formats. CSV and TSV (and any other extension) go through rvl's own reader exactly as before. JSONL, Parquet and Excel go through the shared [`cmdrvl-tabular`](https://github.com/cmdrvl/tabular) reader, which renders every value to one canonical text form; rvl then feeds that text, in memory, to the same CSV pipeline, so the same data gives the same comparison in any container (`tests/formats.rs` runs all 25 old × new pairings of the five formats against the CSV result, redacted and `--explicit`). For JSONL, rvl also retains whether each source cell was a JSON string or number: numeric comparisons use exact decimals, while a JSON string such as `"1"` never becomes numeric key `1`.

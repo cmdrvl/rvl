@@ -5,12 +5,18 @@
 //! digest, and require every candidate digest to match. Loading and hashing remain in rvl.
 //! Unreadable or malformed lockfiles are I/O failures.
 
+#[cfg(feature = "native")]
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "native")]
 use cmdrvl_core::hash::{Algorithm, hash_bytes};
+#[cfg(feature = "native")]
 use cmdrvl_core::lock_matching::{Member, SelectError, Verdict, select};
-use serde::{Deserialize, Serialize};
+#[cfg(feature = "native")]
+use serde::Deserialize;
+use serde::Serialize;
 
+#[cfg(feature = "native")]
 #[derive(Debug, Deserialize)]
 struct Lockfile {
     version: String,
@@ -19,6 +25,7 @@ struct Lockfile {
     members: Vec<LockMember>,
 }
 
+#[cfg(feature = "native")]
 #[derive(Debug, Deserialize)]
 struct LockMember {
     path: String,
@@ -65,17 +72,21 @@ impl From<LockfileError> for LockFailure {
     }
 }
 
+#[cfg(feature = "native")]
 struct LoadedLock {
     path: PathBuf,
     file: Lockfile,
 }
 
 /// Lockfiles parsed once, then used to verify each input.
+#[cfg(feature = "native")]
 pub struct LockSet {
     locks: Vec<LoadedLock>,
 }
 
+#[cfg(feature = "native")]
 impl LockSet {
+    #[cfg(feature = "native")]
     pub fn load(lockfiles: &[PathBuf]) -> Result<Self, LockfileError> {
         let mut locks = Vec::with_capacity(lockfiles.len());
         for path in lockfiles {
@@ -103,6 +114,7 @@ impl LockSet {
     }
 
     /// Verify one input; on success returns the receipts of the lockfiles that vouched for it.
+    #[cfg(feature = "native")]
     pub fn verify(&self, input: &Path) -> Result<Vec<LockReceipt>, LockFailure> {
         let bytes = std::fs::read(input).map_err(|err| LockFailure::InputUnreadable {
             error: err.to_string(),
@@ -217,12 +229,12 @@ impl LockSet {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "native", windows))]
 fn typed_name_for_matching(file: &str) -> String {
     file.replace('\\', "/")
 }
 
-#[cfg(not(windows))]
+#[cfg(all(feature = "native", not(windows)))]
 fn typed_name_for_matching(file: &str) -> String {
     file.to_owned()
 }
@@ -230,7 +242,7 @@ fn typed_name_for_matching(file: &str) -> String {
 /// Hash `bytes` with the algorithm named by the prefix of `expected`. `None` if unsupported.
 /// This remains a focused unit-test helper; production matching uses R1's algorithm list and
 /// hashes each required algorithm before judging.
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 fn hash_like(bytes: &[u8], expected: &str) -> Option<String> {
     Algorithm::of(expected).map(|algorithm| hash_bytes(algorithm, bytes))
 }
@@ -244,7 +256,7 @@ pub fn merge_receipts(into: &mut Vec<LockReceipt>, more: Vec<LockReceipt>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
