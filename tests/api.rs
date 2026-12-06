@@ -94,6 +94,42 @@ fn assert_api_cli_parity(
 }
 
 #[test]
+fn exact_options_match_cli_at_a_tolerance_boundary() {
+    let old = fixture("old.csv");
+    let new = fixture("new.csv");
+    let old_bytes = fs::read(&old).unwrap();
+    let new_bytes = fs::read(&new).unwrap();
+    let mut options = options(&old, &new);
+    options.key = Some("loan_id".into());
+    options.set_threshold_str("0.99999").unwrap();
+
+    for (tolerance, expected_contributors) in [("0.004999999999999999999", 2), ("0.005", 1)] {
+        options.set_tolerance_str(tolerance).unwrap();
+        let result = compare_bytes(&old_bytes, &new_bytes, &options).unwrap();
+        let (exit, cli) = cli_json(
+            &old,
+            &new,
+            &[
+                "--key",
+                "loan_id",
+                "--threshold",
+                "0.99999",
+                "--tolerance",
+                tolerance,
+            ],
+        );
+        assert_eq!(exit, 1);
+        assert_eq!(result.outcome, Outcome::RealChange);
+        assert_eq!(format!("{}\n", result.output), cli);
+        let report: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(
+            report["contributors"].as_array().unwrap().len(),
+            expected_contributors
+        );
+    }
+}
+
+#[test]
 fn compare_bytes_matches_cli_json_for_numeric_and_non_numeric_reports() {
     let old = fixture("old.csv");
     let new = fixture("new.csv");

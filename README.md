@@ -44,6 +44,20 @@ CLI. Disable default features for a filesystem-free comparison kernel; the
 pure `compare_bytes` API remains available, while those path entry points are
 intentionally not compiled. The `cli` feature enables `native` automatically.
 
+Set coverage and tolerance through checked decimal strings before calling
+`compare_bytes`.
+
+```rust
+let mut options = rvl::CompareOptions::default();
+options.set_threshold_str("0.99")?;
+options.set_tolerance_str("0.005")?;
+```
+
+These setters update the values used by comparisons and leave the previous
+setting intact on error. Migrate direct assignments to the old public fields
+to the setters. `threshold()` and `tolerance()` return approximate values for
+display. Run `cargo test --no-default-features` for the portable test suite.
+
 ## Input formats
 
 rvl reads CSV, TSV, JSONL / NDJSON, Parquet and XLSX/XLS, chosen by file extension, and the old and new files may be different formats. CSV and TSV (and any other extension) go through rvl's own reader exactly as before. JSONL, Parquet and Excel go through the shared [`cmdrvl-tabular`](https://github.com/cmdrvl/tabular) reader, which renders every value to one canonical text form; rvl then feeds that text, in memory, to the same CSV pipeline, so the same data gives the same comparison in any container (`tests/formats.rs` runs all 25 old × new pairings of the five formats against the CSV result, redacted and `--explicit`). For JSONL, rvl also retains whether each source cell was a JSON string or number: numeric comparisons use exact decimals, while a JSON string such as `"1"` never becomes numeric key `1`.

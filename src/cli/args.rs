@@ -372,9 +372,8 @@ impl Args {
     }
 }
 
-/// Recover the original decimal token for the CLI verdict path. The public `f64` field remains
-/// for API compatibility and output compatibility; this private CLI-only read avoids using that
-/// rounded value for equality, tolerance or coverage decisions.
+/// Recover the original decimal token for the CLI verdict path. The rounded
+/// value remains available for output compatibility.
 pub(crate) fn exact_cli_decimal(name: &str, fallback: f64) -> ExactDecimal {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     for (index, arg) in args.iter().enumerate() {
@@ -420,36 +419,11 @@ pub(crate) fn color_disabled_by_env(
 }
 
 fn parse_threshold(raw: &str) -> Result<f64, String> {
-    let exact = ExactDecimal::parse(raw)
-        .map_err(|_| "threshold must be a bounded decimal number".to_string())?;
-    let value = parse_finite(raw, "threshold")?;
-    let zero = ExactDecimal::parse("0").expect("zero decimal");
-    let one = ExactDecimal::parse("1").expect("one decimal");
-    if exact <= zero || exact > one {
-        return Err("threshold must be 0 < x <= 1".to_string());
-    }
-    Ok(value)
+    crate::api::parse_threshold_setting(raw).map(|(_, approximate)| approximate)
 }
 
 fn parse_tolerance(raw: &str) -> Result<f64, String> {
-    let exact = ExactDecimal::parse(raw)
-        .map_err(|_| "tolerance must be a bounded decimal number".to_string())?;
-    let value = parse_finite(raw, "tolerance")?;
-    let zero = ExactDecimal::parse("0").expect("zero decimal");
-    if exact < zero {
-        return Err("tolerance must be >= 0".to_string());
-    }
-    Ok(value)
-}
-
-fn parse_finite(raw: &str, label: &str) -> Result<f64, String> {
-    let value = raw
-        .parse::<f64>()
-        .map_err(|_| format!("{label} must be a valid number"))?;
-    if !value.is_finite() {
-        return Err(format!("{label} must be a finite number"));
-    }
-    Ok(value)
+    crate::api::parse_tolerance_setting(raw).map(|(_, approximate)| approximate)
 }
 
 fn parse_delimiter(raw: &str) -> Result<u8, String> {

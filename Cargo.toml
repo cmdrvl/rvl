@@ -1,6 +1,6 @@
 [package]
 name = "rvl"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 authors = ["CMD+RVL <engineering@cmdrvl.com>"]
 description = "Reveal the smallest set of numeric changes that explain what actually changed."
@@ -13,6 +13,7 @@ categories = ["command-line-utilities"]
 [[bin]]
 name = "rvl"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"], optional = true }
@@ -47,10 +48,134 @@ spine-rules = { git = "https://github.com/cmdrvl/spine-rules" }
 [[bench]]
 name = "runtime"
 harness = false
+required-features = ["cli"]
 
 [[bench]]
 name = "bakeoff"
 harness = false
+required-features = ["cli"]
+
+[[example]]
+name = "path_api_probe"
+required-features = ["native"]
+
+# These tests invoke the binary or exercise CLI-only Rust modules.
+
+[[test]]
+name = "api"
+required-features = ["cli"]
+
+[[test]]
+name = "capsule_replay"
+required-features = ["cli"]
+
+[[test]]
+name = "cli_exit"
+required-features = ["cli"]
+
+[[test]]
+name = "column_changes"
+required-features = ["cli"]
+
+[[test]]
+name = "doctor"
+required-features = ["cli"]
+
+[[test]]
+name = "exact_decimal_regressions"
+required-features = ["cli"]
+
+[[test]]
+name = "exhaustive"
+required-features = ["cli"]
+
+[[test]]
+name = "exit_routing"
+required-features = ["cli"]
+
+[[test]]
+name = "family_contract"
+required-features = ["cli"]
+
+[[test]]
+name = "formats"
+required-features = ["cli"]
+
+[[test]]
+name = "golden_rules"
+required-features = ["cli"]
+
+[[test]]
+name = "key_overlap"
+required-features = ["cli"]
+
+[[test]]
+name = "lock_flag"
+required-features = ["cli"]
+
+[[test]]
+name = "non_numeric"
+required-features = ["cli"]
+
+[[test]]
+name = "non_numeric_nullity"
+required-features = ["cli"]
+
+[[test]]
+name = "non_numeric_redaction"
+required-features = ["cli"]
+
+[[test]]
+name = "numeric_redaction"
+required-features = ["cli"]
+
+[[test]]
+name = "profile_integration"
+required-features = ["cli"]
+
+[[test]]
+name = "property_invariants"
+required-features = ["cli"]
+
+[[test]]
+name = "property_regressions"
+required-features = ["cli"]
+
+[[test]]
+name = "redaction_key_env"
+required-features = ["cli"]
+
+[[test]]
+name = "refusal_redaction"
+required-features = ["cli"]
+
+[[test]]
+name = "regression"
+required-features = ["cli"]
+
+[[test]]
+name = "typo_recovery"
+required-features = ["cli"]
+
+[[test]]
+name = "witness"
+required-features = ["cli"]
+
+[[test]]
+name = "witness_ledger_read"
+required-features = ["cli"]
+
+[[test]]
+name = "witness_query"
+required-features = ["cli"]
+
+[[test]]
+name = "witness_released"
+required-features = ["cli"]
+
+[[test]]
+name = "witness_schema"
+required-features = ["cli"]
 
 [profile.release]
 opt-level = "z"

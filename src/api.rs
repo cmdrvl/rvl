@@ -39,10 +39,10 @@ pub struct CompareOptions {
     pub new_name: String,
     pub key: Option<String>,
     pub key_mode: KeyMode,
-    pub threshold: f64,
-    pub tolerance: f64,
-    pub(crate) threshold_exact: ExactDecimal,
-    pub(crate) tolerance_exact: ExactDecimal,
+    pub(crate) threshold: f64,
+    pub(crate) tolerance: f64,
+    threshold_exact: ExactDecimal,
+    tolerance_exact: ExactDecimal,
     pub delimiter: Option<u8>,
     pub exhaustive: bool,
     pub audit_fields: bool,
@@ -121,6 +121,34 @@ impl Default for CompareOptions {
 }
 
 impl CompareOptions {
+    /// Set the exact coverage threshold. Accepts a bounded decimal in (0, 1].
+    /// On error the previous threshold remains in effect.
+    pub fn set_threshold_str(&mut self, raw: &str) -> Result<(), String> {
+        let (exact, approximate) = parse_threshold_setting(raw)?;
+        self.threshold_exact = exact;
+        self.threshold = approximate;
+        Ok(())
+    }
+
+    /// Set the exact cell tolerance. Accepts a bounded, nonnegative decimal.
+    /// On error the previous tolerance remains in effect.
+    pub fn set_tolerance_str(&mut self, raw: &str) -> Result<(), String> {
+        let (exact, approximate) = parse_tolerance_setting(raw)?;
+        self.tolerance_exact = exact;
+        self.tolerance = approximate;
+        Ok(())
+    }
+
+    /// Approximate coverage threshold for display.
+    pub fn threshold(&self) -> f64 {
+        self.threshold
+    }
+
+    /// Approximate cell tolerance for display.
+    pub fn tolerance(&self) -> f64 {
+        self.tolerance
+    }
+
     pub(crate) fn sheet_for(&self, side: crate::refusal::details::FileSide) -> Option<&str> {
         #[cfg(feature = "cli")]
         {
@@ -144,6 +172,37 @@ impl CompareOptions {
     pub(crate) fn tolerance_decimal(&self) -> &ExactDecimal {
         &self.tolerance_exact
     }
+}
+
+pub(crate) fn parse_threshold_setting(raw: &str) -> Result<(ExactDecimal, f64), String> {
+    let (exact, approximate) = parse_setting(raw, "threshold")?;
+    let zero = ExactDecimal::parse("0").expect("zero decimal");
+    let one = ExactDecimal::parse("1").expect("one decimal");
+    if exact <= zero || exact > one {
+        return Err("threshold must be 0 < x <= 1".to_string());
+    }
+    Ok((exact, approximate))
+}
+
+pub(crate) fn parse_tolerance_setting(raw: &str) -> Result<(ExactDecimal, f64), String> {
+    let (exact, approximate) = parse_setting(raw, "tolerance")?;
+    let zero = ExactDecimal::parse("0").expect("zero decimal");
+    if exact < zero {
+        return Err("tolerance must be >= 0".to_string());
+    }
+    Ok((exact, approximate))
+}
+
+fn parse_setting(raw: &str, label: &str) -> Result<(ExactDecimal, f64), String> {
+    let exact = ExactDecimal::parse(raw)
+        .map_err(|_| format!("{label} must be a bounded decimal number"))?;
+    let approximate = raw
+        .parse::<f64>()
+        .map_err(|_| format!("{label} must be a valid number"))?;
+    if !approximate.is_finite() {
+        return Err(format!("{label} must be a finite number"));
+    }
+    Ok((exact, approximate))
 }
 
 #[cfg(feature = "cli")]
@@ -208,4 +267,38 @@ pub fn compare_bytes(
         output: result.output,
         column_changes: result.column_changes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_threshold_controls_coverage_and_errors_preserve_settings() {
+        let old = b"id,value\na,1\nb,1\n";
+        let new = b"id,value\na,4\nb,2\n";
+        let mut options = CompareOptions::default();
+        options.set_threshold_str("0.75").unwrap();
+        options.set_tolerance_str("0").unwrap();
+        let compare = |options: &CompareOptions| {
+            let result = compare_bytes(old, new, options).unwrap();
+            assert_eq!(result.outcome, Outcome::RealChange);
+            let report: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+            report["contributors"].as_array().unwrap().len()
+        };
+        assert_eq!(compare(&options), 1);
+
+        options.set_threshold_str("0.75000000000000000001").unwrap();
+        assert_eq!(options.threshold(), 0.75);
+        assert_eq!(compare(&options), 2);
+        for invalid in ["0", "-0.1", "1.00000000000000000001", "NaN", "1e-4000"] {
+            assert!(options.set_threshold_str(invalid).is_err(), "{invalid}");
+        }
+        for invalid in ["-1e-400", "inf", "1e309"] {
+            assert!(options.set_tolerance_str(invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(options.tolerance(), 0.0);
+        assert_eq!(options.tolerance_decimal().to_normalized_string(), "0");
+        assert_eq!(compare(&options), 2);
+    }
 }
