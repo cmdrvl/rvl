@@ -23,6 +23,8 @@ pub enum RefusalCode {
     MixedTypes,
     NoNumeric,
     Missingness,
+    MissingPolicyRequiresOverlap,
+    NoNumericComparisons,
     Diffuse,
     AuditLimit,
     AuditFieldsRequiresExhaustive,
@@ -38,7 +40,7 @@ pub enum RefusalCode {
 pub struct UnknownRefusalCode;
 
 impl RefusalCode {
-    pub const ALL: [RefusalCode; 28] = [
+    pub const ALL: [RefusalCode; 30] = [
         RefusalCode::Io,
         RefusalCode::Encoding,
         RefusalCode::CsvParse,
@@ -58,6 +60,8 @@ impl RefusalCode {
         RefusalCode::MixedTypes,
         RefusalCode::NoNumeric,
         RefusalCode::Missingness,
+        RefusalCode::MissingPolicyRequiresOverlap,
+        RefusalCode::NoNumericComparisons,
         RefusalCode::Diffuse,
         RefusalCode::AuditLimit,
         RefusalCode::AuditFieldsRequiresExhaustive,
@@ -91,6 +95,8 @@ impl RefusalCode {
             RefusalCode::MixedTypes => "E_MIXED_TYPES",
             RefusalCode::NoNumeric => "E_NO_NUMERIC",
             RefusalCode::Missingness => "E_MISSINGNESS",
+            RefusalCode::MissingPolicyRequiresOverlap => "E_MISSING_POLICY_REQUIRES_OVERLAP",
+            RefusalCode::NoNumericComparisons => "E_NO_NUMERIC_COMPARISONS",
             RefusalCode::Diffuse => "E_DIFFUSE",
             RefusalCode::AuditLimit => "E_AUDIT_LIMIT",
             RefusalCode::AuditFieldsRequiresExhaustive => "E_AUDIT_FIELDS_REQUIRES_EXHAUSTIVE",
@@ -126,6 +132,10 @@ impl RefusalCode {
             RefusalCode::MixedTypes => "mixed numeric and non-numeric values",
             RefusalCode::NoNumeric => "no numeric columns in common",
             RefusalCode::Missingness => "numeric-vs-missing mismatch (refusal)",
+            RefusalCode::MissingPolicyRequiresOverlap => {
+                "skip-partial requires keyed overlap alignment"
+            }
+            RefusalCode::NoNumericComparisons => "no numeric pairs remain to compare",
             RefusalCode::Diffuse => "diffuse change below coverage threshold",
             RefusalCode::AuditLimit => "audit output limit exceeded",
             RefusalCode::AuditFieldsRequiresExhaustive => "field audit requires exhaustive mode",
@@ -179,6 +189,8 @@ impl FromStr for RefusalCode {
             "E_MIXED_TYPES" => Ok(RefusalCode::MixedTypes),
             "E_NO_NUMERIC" => Ok(RefusalCode::NoNumeric),
             "E_MISSINGNESS" => Ok(RefusalCode::Missingness),
+            "E_MISSING_POLICY_REQUIRES_OVERLAP" => Ok(RefusalCode::MissingPolicyRequiresOverlap),
+            "E_NO_NUMERIC_COMPARISONS" => Ok(RefusalCode::NoNumericComparisons),
             "E_DIFFUSE" => Ok(RefusalCode::Diffuse),
             "E_AUDIT_LIMIT" => Ok(RefusalCode::AuditLimit),
             "E_AUDIT_FIELDS_REQUIRES_EXHAUSTIVE" => Ok(RefusalCode::AuditFieldsRequiresExhaustive),

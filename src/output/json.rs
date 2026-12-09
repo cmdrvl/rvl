@@ -44,6 +44,24 @@ pub struct Alignment {
     pub key_columns: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_membership: Option<KeyMembership>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<MissingReport>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MissingReport {
+    pub missing_policy: crate::api::MissingPolicy,
+    pub skipped_partial_count: u64,
+    pub skipped_by_column: Vec<SkippedColumn>,
+    pub skipped_keys_sample: Vec<Vec<String>>,
+    pub skipped_keys_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedColumn {
+    pub column: String,
+    pub old_blank_new_num: u64,
+    pub old_num_new_blank: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,6 +85,7 @@ impl Alignment {
             key_column: Some(encode_key_label_json(key_columns)),
             key_columns: encode_key_components_json(key_columns),
             key_membership: None,
+            missing: None,
         }
     }
 
@@ -76,6 +95,7 @@ impl Alignment {
             key_column: None,
             key_columns: Vec::new(),
             key_membership: None,
+            missing: None,
         }
     }
 }
@@ -729,6 +749,7 @@ mod tests {
                 key_column: Some("u8:id".to_string()),
                 key_columns: vec!["u8:id".to_string()],
                 key_membership: None,
+                missing: None,
             },
             dialect: Dialect {
                 old: Some(DialectSide::new(b',', b'"', None)),

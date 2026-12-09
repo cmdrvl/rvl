@@ -25,7 +25,7 @@ pub mod repro;
 pub mod tabular_input;
 pub mod witness;
 
-pub use api::{CompareOptions, CompareResult, KeyMode, Outcome, compare_bytes};
+pub use api::{CompareOptions, CompareResult, KeyMode, MissingPolicy, Outcome, compare_bytes};
 
 #[cfg(feature = "cli")]
 pub(crate) const OPERATOR_JSON: &str = include_str!("../operator.json");
@@ -198,6 +198,22 @@ fn handle_display_mode(mode: DisplayMode) -> Result<u8, Box<dyn std::error::Erro
                                 "type": "array",
                                 "items": { "type": "string" }
                             },
+                            "missing_policy": { "const": "skip-partial" },
+                            "skipped_partial_count": { "type": "integer", "minimum": 0 },
+                            "skipped_by_column": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["column", "old_blank_new_num", "old_num_new_blank"],
+                                    "properties": {
+                                        "column": { "type": "string" },
+                                        "old_blank_new_num": { "type": "integer", "minimum": 0 },
+                                        "old_num_new_blank": { "type": "integer", "minimum": 0 }
+                                    }
+                                }
+                            },
+                            "skipped_keys_sample": { "$ref": "#/$defs/key_samples" },
+                            "skipped_keys_truncated": { "type": "boolean" },
                             "key_membership": {
                                 "type": "object",
                                 "description": "Present only in overlap mode. Verdict and metrics cover continuing rows only. Samples contain at most ten byte-sorted encoded key tuples and are omitted unless --explicit is active.",

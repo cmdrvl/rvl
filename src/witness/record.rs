@@ -190,6 +190,12 @@ impl WitnessRecord {
         if args.key_mode == crate::cli::args::KeyMode::Overlap {
             params.insert("key_mode".to_string(), serde_json::json!(args.key_mode));
         }
+        if !args.missing_policy.is_refuse() {
+            params.insert(
+                "missing_policy".to_owned(),
+                serde_json::json!(args.missing_policy),
+            );
+        }
         if !args.lock.is_empty() {
             // Lockfiles requested, and (separately) the ones that actually verified the inputs.
             params.insert(

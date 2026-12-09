@@ -21,7 +21,7 @@ use crate::alignment::key_join::{
 };
 use crate::alignment::key_parse::parse_key_identifier;
 use crate::alignment::shuffle::detect_shuffle;
-use crate::api::{CompareOptions, KeyMode, Outcome};
+use crate::api::{CompareOptions, KeyMode, MissingPolicy, Outcome};
 #[cfg(feature = "cli")]
 use crate::cli::args::Args;
 use crate::csv::blank::is_blank_record;
@@ -66,8 +66,9 @@ use crate::output::human::refusal::{RefusalBody, render_refusal_body};
 use crate::output::json::{
     Alignment as JsonAlignment, Audit as JsonAudit, CategoricalTransition, ColumnChange, Counts,
     DateShift, Dialect, DialectSide, ExactContributorValues, ExactOutputValues,
-    FieldChange as JsonFieldChange, Files, JsonContext, JsonOutput, Metrics, NonNumericReport,
-    NullityFlip, OutputMode as JsonOutputMode, Refusal as JsonRefusal, RowChurn, TextChurn,
+    FieldChange as JsonFieldChange, Files, JsonContext, JsonOutput, Metrics, MissingReport,
+    NonNumericReport, NullityFlip, OutputMode as JsonOutputMode, Refusal as JsonRefusal, RowChurn,
+    SkippedColumn, TextChurn,
 };
 use crate::profile::{ColumnRegistryRunInfo, ResolvedProfile};
 #[cfg(feature = "cli")]
@@ -235,6 +236,23 @@ fn run_with_sources(
         old: &old_path,
         new: &new_path,
     };
+
+    if options.missing_policy == MissingPolicy::SkipPartial && options.key_mode != KeyMode::Overlap
+    {
+        let refusal = RefusalPayload::with_default_next(
+            RefusalCode::MissingPolicyRequiresOverlap,
+            RefusalKind::MissingPolicyRequiresOverlap,
+            rerun_paths,
+        );
+        return Ok(render_refusal(
+            refusal,
+            options,
+            None,
+            None,
+            None,
+            &ProfileRunInfo::default(),
+        ));
+    }
 
     if options.audit_fields && !options.exhaustive && !options.non_numeric {
         let refusal = RefusalPayload::with_default_next(
@@ -961,6 +979,8 @@ fn run_diff(
         }
     };
 
+    let skip_partial = args.missing_policy == MissingPolicy::SkipPartial;
+    let mut skipped = skip_partial.then(|| PartialMissing::new(context.redaction_key));
     let numeric_columns = match &alignment {
         AlignmentContext::Key { key_rows, .. } => {
             let rows = key_rows.iter().map(|row| {
@@ -980,7 +1000,11 @@ fn run_diff(
                     },
                 )
             });
-            match detect_numeric_columns_with(&intersection.common, rows, args.non_numeric) {
+            match detect_numeric_columns_with(
+                &intersection.common,
+                rows,
+                args.non_numeric || skip_partial,
+            ) {
                 Ok(columns) => columns,
                 Err(err) => {
                     let refusal = map_column_error(err, rerun_paths);
@@ -1061,7 +1085,8 @@ fn run_diff(
             RefusalKind::NoNumeric,
             rerun_paths,
         );
-        let alignment_mode = alignment.json_alignment(args.explicit);
+        let mut alignment_mode = alignment.json_alignment(args.explicit);
+        alignment_mode.missing = skipped.map(|skipped| skipped.report(args.explicit));
         let counts = Counts {
             rows_old: Some(rows_old),
             rows_new: Some(rows_new),
@@ -1148,6 +1173,7 @@ fn run_diff(
     let mut tie_breaker = TieBreaker::default();
     let tolerance = args.tolerance_decimal().clone();
     let mut numeric_cells_changed = 0u64;
+    let mut numeric_pairs = 0u64;
     let mut exhaustive_details = Vec::new();
     let mut column_change_stats = BTreeMap::new();
     let mut last_contributing_cell = None;
@@ -1167,6 +1193,7 @@ fn run_diff(
             AlignmentContext::Key { key_rows, .. } => {
                 for row in key_rows.iter() {
                     let row_id = RowId::key(row.key.clone());
+                    let mut row_skipped = false;
                     for column in &numeric_columns {
                         let old_raw = row
                             .old
@@ -1180,7 +1207,16 @@ fn run_diff(
                             .get(column.new_index)
                             .map(|v| v.as_slice())
                             .unwrap_or(b"");
-                        if is_missing_token(old_raw) && is_missing_token(new_raw) {
+                        let old_missing = is_missing_token(old_raw);
+                        let new_missing = is_missing_token(new_raw);
+                        if old_missing && new_missing {
+                            continue;
+                        }
+                        if let Some(skipped) = &mut skipped
+                            && (old_missing || new_missing)
+                        {
+                            skipped.record_cell(&column.name, old_missing);
+                            row_skipped = true;
                             continue;
                         }
                         if row
@@ -1233,6 +1269,7 @@ fn run_diff(
                                 ));
                             }
                         };
+                        numeric_pairs += 1;
                         if let Err(quantity) = exact_cells.observe(
                             cell_id,
                             old_val,
@@ -1250,6 +1287,9 @@ fn run_diff(
                                 &active_profile.info,
                             ));
                         }
+                    }
+                    if row_skipped && let Some(skipped) = &mut skipped {
+                        skipped.record_key(&row.key, args.explicit);
                     }
                 }
             }
@@ -1389,7 +1429,8 @@ fn run_diff(
         None
     };
 
-    let alignment_mode = alignment.json_alignment(args.explicit);
+    let mut alignment_mode = alignment.json_alignment(args.explicit);
+    alignment_mode.missing = skipped.map(|skipped| skipped.report(args.explicit));
 
     let counts = Counts {
         rows_old: Some(rows_old),
@@ -1409,7 +1450,11 @@ fn run_diff(
         columns_old_only: Some(intersection.old_only.len() as u64),
         columns_new_only: Some(intersection.new_only.len() as u64),
         numeric_columns: Some(numeric_columns.len() as u64),
-        numeric_cells_checked: Some(rows_aligned * numeric_columns.len() as u64),
+        numeric_cells_checked: Some(if skip_partial {
+            numeric_pairs
+        } else {
+            rows_aligned * numeric_columns.len() as u64
+        }),
         numeric_cells_changed: Some(numeric_cells_changed),
     };
 
@@ -1420,6 +1465,27 @@ fn run_diff(
             .as_ref()
             .and_then(|coverage| crate::numeric::exact::ratio_f64(coverage, &total_change).ok()),
     };
+
+    if skip_partial && numeric_pairs == 0 {
+        let refusal = RefusalPayload::with_default_next(
+            RefusalCode::NoNumericComparisons,
+            RefusalKind::NoNumericComparisons,
+            rerun_paths,
+        );
+        return Ok(render_refusal_with_context(
+            refusal,
+            args,
+            RefusalContext {
+                key: alignment_key_columns,
+                dialect_old,
+                dialect_new,
+                alignment: alignment_mode,
+                profile: active_profile.info.clone(),
+                counts,
+                metrics: Metrics::default(),
+            },
+        ));
+    }
 
     let alignment_label = alignment_key_columns.map(render_key_human);
 
@@ -2312,6 +2378,7 @@ fn render_refusal_with_context(
             &header,
             &args.tolerance_decimal().to_normalized_string(),
         ));
+        append_skipped_count(&mut lines, context.alignment.missing.as_ref());
         lines.push(String::new());
         let body = RefusalBody {
             code: refusal.code,
@@ -2379,6 +2446,7 @@ fn render_no_real_change(
             &old_display,
             &new_display,
         ));
+        append_skipped_count(&mut lines, ctx.alignment.missing.as_ref());
         lines.push(String::new());
         lines.extend(render_no_real_body_exact(
             &crate::numeric::exact::to_rvl_output_string(max_abs_delta),
@@ -2461,6 +2529,7 @@ fn render_real_change(
             &old_display,
             &new_display,
         ));
+        append_skipped_count(&mut lines, ctx.alignment.missing.as_ref());
         lines.push(String::new());
         let mut marker = Marker::new(redaction_key);
         let exact_contributors =
@@ -3291,6 +3360,86 @@ fn non_numeric_label(column: &[u8], explicit: bool) -> String {
         encode_identifier_json(column)
     } else {
         "[REDACTED]".to_string()
+    }
+}
+
+fn append_skipped_count(lines: &mut Vec<String>, missing: Option<&MissingReport>) {
+    if let Some(report) = missing {
+        lines.push(format!(
+            "Skipped {} partial numeric pairs",
+            report.skipped_partial_count
+        ));
+    }
+}
+
+struct PartialMissing<'a> {
+    cells: u64,
+    columns: BTreeMap<Vec<u8>, (u64, u64)>,
+    keys: Vec<Vec<String>>,
+    keys_truncated: bool,
+    marker: Marker<'a>,
+}
+
+impl<'a> PartialMissing<'a> {
+    fn new(redaction_key: Option<&'a RedactionKey>) -> Self {
+        Self {
+            cells: 0,
+            columns: BTreeMap::new(),
+            keys: Vec::new(),
+            keys_truncated: false,
+            marker: Marker::new(redaction_key),
+        }
+    }
+
+    fn record_cell(&mut self, column: &[u8], old_missing: bool) {
+        self.cells += 1;
+        let (old_blank, new_blank) = self.columns.entry(column.to_vec()).or_default();
+        if old_missing {
+            *old_blank += 1;
+        } else {
+            *new_blank += 1;
+        }
+    }
+
+    // Overlap rows arrive in byte-sorted key order.
+    fn record_key(&mut self, key: &KeyValue, explicit: bool) {
+        if self.keys.len() == 10 {
+            self.keys_truncated = true;
+            return;
+        }
+        let sample = if explicit {
+            encode_key_components_json(key)
+        } else if let RowIdent::Opaque(bytes) = non_numeric_row_token(Some(key), 0, false) {
+            vec![self.marker.mark(Namespace::Row, &bytes)]
+        } else {
+            unreachable!("redacted key identity is opaque")
+        };
+        self.keys.push(sample);
+    }
+
+    fn report(mut self, explicit: bool) -> MissingReport {
+        let skipped_by_column = self
+            .columns
+            .into_iter()
+            .map(
+                |(column, (old_blank_new_num, old_num_new_blank))| SkippedColumn {
+                    column: if explicit {
+                        encode_identifier_json(&column)
+                    } else {
+                        self.marker.mark(Namespace::Column, &column)
+                    },
+                    old_blank_new_num,
+                    old_num_new_blank,
+                },
+            )
+            .collect();
+        MissingReport {
+            missing_policy: MissingPolicy::SkipPartial,
+            skipped_partial_count: self.cells,
+            skipped_by_column,
+            skipped_keys_sample: self.keys,
+            skipped_keys_truncated: self.keys_truncated,
+        }
     }
 }
 
@@ -4253,6 +4402,8 @@ fn refusal_detail_json(detail: &RefusalDetail) -> Value {
             obj
         }
         RefusalKind::NoNumeric => json!({}),
+        RefusalKind::MissingPolicyRequiresOverlap => json!({"required_key_mode": "overlap"}),
+        RefusalKind::NoNumericComparisons => json!({"numeric_cells_checked": 0}),
         RefusalKind::Missingness {
             file,
             record,

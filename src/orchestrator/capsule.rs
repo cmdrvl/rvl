@@ -5,7 +5,7 @@ use cmdrvl_core::hash::{Algorithm, hash_bytes as prefixed_hash};
 use serde::Serialize;
 use serde_json::value::RawValue;
 
-use crate::api::{CompareOptions, KeyMode};
+use crate::api::{CompareOptions, KeyMode, MissingPolicy};
 use crate::cli::args::exact_cli_decimal_text;
 use crate::cli::exit::Outcome;
 use crate::profile::render_profile_yaml_with_registry_override;
@@ -109,6 +109,8 @@ struct CapsuleArgs {
     new: String,
     key: Option<String>,
     key_mode: KeyMode,
+    #[serde(skip_serializing_if = "MissingPolicy::is_refuse")]
+    missing_policy: MissingPolicy,
     profile: Option<String>,
     profile_id: Option<String>,
     threshold: Box<RawValue>,
@@ -199,6 +201,7 @@ pub(super) fn write_capsule(
         new: new_path,
         key: args.key.clone(),
         key_mode: args.key_mode,
+        missing_policy: args.missing_policy,
         profile: args
             .profile
             .as_ref()
@@ -378,6 +381,9 @@ pub(super) fn build_comparison_command(
 
     if args.key_mode == KeyMode::Overlap {
         parts.push("--key-mode overlap".to_string());
+    }
+    if args.missing_policy == MissingPolicy::SkipPartial {
+        parts.push("--missing-policy skip-partial".to_owned());
     }
 
     if let Some(key) = args.key.as_deref() {

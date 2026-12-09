@@ -56,6 +56,10 @@ pub struct Args {
     #[arg(long, value_enum, default_value = "exact")]
     pub key_mode: KeyMode,
 
+    /// Skip numeric-vs-blank cells individually in overlap mode and report the exclusions.
+    #[arg(long, value_enum, default_value = "refuse")]
+    pub missing_policy: crate::api::MissingPolicy,
+
     /// Coverage target: 0 < x <= 1 (default: 0.95).
     #[arg(
         long,
@@ -329,6 +333,7 @@ impl Args {
             new_sheet: None,
             key,
             key_mode: KeyMode::Exact,
+            missing_policy: crate::api::MissingPolicy::Refuse,
             threshold,
             tolerance,
             delimiter,

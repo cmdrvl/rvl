@@ -295,6 +295,8 @@ pub enum RefusalKind {
         key_value: Option<KeyValue>,
     },
     NoNumeric,
+    MissingPolicyRequiresOverlap,
+    NoNumericComparisons,
     Missingness {
         file: FileSide,
         record: Option<u64>,
@@ -495,6 +497,8 @@ impl RefusalKind {
             RefusalKind::NoNumeric => {
                 "ensure common numeric columns exist (or adjust inputs) and rerun".to_string()
             }
+            RefusalKind::MissingPolicyRequiresOverlap => "use --key-mode overlap with --key or a profile key, or use --missing-policy refuse".to_owned(),
+            RefusalKind::NoNumericComparisons => "supply overlapping rows with numbers on both sides of at least one common column".to_owned(),
             RefusalKind::Missingness { .. } => {
                 "fill missing values or remove the column, then rerun".to_string()
             }

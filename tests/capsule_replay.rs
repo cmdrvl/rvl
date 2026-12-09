@@ -113,6 +113,7 @@ fn run_with_capsule(
         new_sheet: None,
         key: key.map(str::to_string),
         key_mode: Default::default(),
+        missing_policy: Default::default(),
         threshold: 0.95,
         tolerance: 1e-9,
         delimiter: None,
@@ -168,7 +169,14 @@ fn replay_from_manifest(manifest: &Value, capsule_dir: &Path) -> Value {
             .get("key")
             .and_then(Value::as_str)
             .map(str::to_string),
-        key_mode: Default::default(),
+        key_mode: match args_block.get("key_mode").and_then(Value::as_str) {
+            Some("overlap") => rvl::cli::args::KeyMode::Overlap,
+            _ => rvl::cli::args::KeyMode::Exact,
+        },
+        missing_policy: match args_block.get("missing_policy").and_then(Value::as_str) {
+            Some("skip-partial") => rvl::MissingPolicy::SkipPartial,
+            _ => rvl::MissingPolicy::Refuse,
+        },
         threshold: args_block
             .get("threshold")
             .and_then(Value::as_f64)
@@ -277,6 +285,56 @@ fn assert_manifest_shape(manifest: &Value) {
     assert!(manifest["contributor_summary"]["count"].is_u64());
     assert!(manifest["contributor_summary"]["coverage"].is_number());
     assert!(manifest["contributor_summary"]["top"].is_array());
+}
+
+#[test]
+fn skip_partial_policy_round_trips_through_witness_and_capsule() {
+    let root = temp_dir();
+    let old = write_file(&root, "old.csv", "id,amount\nA,\nB,2\n");
+    let new = write_file(&root, "new.csv", "id,amount\nA,3\nB,4\n");
+    let capsules = root.join("capsules");
+    let ledger = root.join("witness.jsonl");
+    let output = Command::new(env!("CARGO_BIN_EXE_rvl"))
+        .env_remove("RVL_REDACTION_KEY")
+        .env("EPISTEMIC_WITNESS", &ledger)
+        .arg(old)
+        .arg(new)
+        .arg("--capsule-out")
+        .arg(&capsules)
+        .args([
+            "--key",
+            "id",
+            "--key-mode",
+            "overlap",
+            "--missing-policy",
+            "skip-partial",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let original: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let witness: Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+    assert_eq!(witness["params"]["missing_policy"], "skip-partial");
+    let capsule = only_capsule_dir(&capsules);
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(capsule.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["args"]["missing_policy"], "skip-partial");
+    assert!(
+        manifest["replay_command"]
+            .as_str()
+            .unwrap()
+            .contains("--missing-policy skip-partial")
+    );
+    let replay = replay_from_manifest(&manifest, &capsule);
+    assert_eq!(replay["counts"], original["counts"]);
+    assert_eq!(replay["alignment"], original["alignment"]);
+    cleanup(&root);
 }
 
 #[test]

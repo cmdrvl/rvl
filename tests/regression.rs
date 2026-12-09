@@ -17,6 +17,7 @@ fn run_case(old: &str, new: &str, key: Option<&str>, json: bool) -> String {
         new_sheet: None,
         key: key.map(|value| value.to_string()),
         key_mode: Default::default(),
+        missing_policy: Default::default(),
         threshold: 0.95,
         tolerance: 1e-9,
         delimiter: None,

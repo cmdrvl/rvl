@@ -31,6 +31,23 @@ pub enum KeyMode {
     Overlap,
 }
 
+/// Numeric-vs-blank policy for keyed comparisons.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+#[serde(rename_all = "kebab-case")]
+pub enum MissingPolicy {
+    #[default]
+    Refuse,
+    SkipPartial,
+}
+
+#[cfg(feature = "cli")]
+impl MissingPolicy {
+    pub(crate) fn is_refuse(&self) -> bool {
+        *self == Self::Refuse
+    }
+}
+
 /// Options shared by the CLI comparison engine and [`compare_bytes`].
 #[derive(Debug, Clone)]
 pub struct CompareOptions {
@@ -39,6 +56,7 @@ pub struct CompareOptions {
     pub new_name: String,
     pub key: Option<String>,
     pub key_mode: KeyMode,
+    pub missing_policy: MissingPolicy,
     pub(crate) threshold: f64,
     pub(crate) tolerance: f64,
     threshold_exact: ExactDecimal,
@@ -83,6 +101,7 @@ impl Default for CompareOptions {
             new_name: "new.csv".to_owned(),
             key: None,
             key_mode: KeyMode::Exact,
+            missing_policy: MissingPolicy::Refuse,
             threshold: 0.95,
             tolerance: 1e-9,
             threshold_exact: ExactDecimal::parse("0.95").expect("default threshold"),
@@ -220,6 +239,7 @@ impl CompareOptions {
                 crate::cli::args::KeyMode::Exact => KeyMode::Exact,
                 crate::cli::args::KeyMode::Overlap => KeyMode::Overlap,
             },
+            missing_policy: args.missing_policy,
             threshold: args.threshold,
             tolerance: args.tolerance,
             threshold_exact: crate::cli::args::exact_cli_decimal("--threshold", args.threshold),

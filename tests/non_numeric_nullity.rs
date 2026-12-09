@@ -86,6 +86,86 @@ fn flip_pair(scratch: &Scratch) -> (PathBuf, PathBuf) {
 }
 
 #[test]
+fn skip_partial_compares_complete_pairs_and_accounts_for_both_directions() {
+    let scratch = Scratch::new("skip-partial");
+    let old = scratch.write(
+        "old.csv",
+        &format!("id,a,b\nK2,2,10\n{KEY_CANARY},3,\nK1,1,9\n"),
+    );
+    let new = scratch.write(
+        "new.csv",
+        &format!("id,a,b\n{KEY_CANARY},4,12.5\nK1,1,9\nK2,2,\n"),
+    );
+    let key = ["--key", "id", "--key-mode", "overlap"];
+    let strict = run(&old, &new, &key);
+    let explicit_strict = run(
+        &old,
+        &new,
+        &[&key[..], &["--missing-policy", "refuse"]].concat(),
+    );
+    assert_eq!(strict.status.code(), Some(2));
+    assert_eq!(strict.stdout, explicit_strict.stdout);
+    assert_eq!(json(&strict)["refusal"]["code"], "E_MISSINGNESS");
+    let opts = [&key[..], &["--missing-policy", "skip-partial"]].concat();
+    let redacted = run(&old, &new, &opts);
+    assert_eq!(redacted.status.code(), Some(1));
+    assert!(!text(&redacted).contains(KEY_CANARY));
+    let report = json(&run(
+        &old,
+        &new,
+        &[opts.as_slice(), &["--explicit"]].concat(),
+    ));
+    assert_eq!(report["counts"]["numeric_cells_checked"], 4);
+    assert_eq!(report["counts"]["numeric_cells_changed"], 1);
+    assert_eq!(report["alignment"]["missing_policy"], "skip-partial");
+    assert_eq!(report["alignment"]["skipped_partial_count"], 2);
+    assert_eq!(
+        report["alignment"]["skipped_by_column"],
+        serde_json::json!([
+            {"column": "u8:b", "old_blank_new_num": 1, "old_num_new_blank": 1}
+        ])
+    );
+    assert_eq!(
+        report["alignment"]["skipped_keys_sample"],
+        serde_json::json!([["u8:K2"], [format!("u8:{KEY_CANARY}")]])
+    );
+    assert_eq!(report["alignment"]["skipped_keys_truncated"], false);
+}
+
+#[test]
+fn skip_partial_refuses_when_no_numeric_pairs_remain() {
+    let scratch = Scratch::new("no-pairs");
+    let old = scratch.write("old.csv", "id,amount\nA,\nB,42\n");
+    let new = scratch.write("new.csv", "id,amount\nA,41\nB,\n");
+    let selected = run(
+        &old,
+        &new,
+        &[
+            "--key",
+            "id",
+            "--key-mode",
+            "overlap",
+            "--missing-policy",
+            "skip-partial",
+        ],
+    );
+    assert_eq!(selected.status.code(), Some(2));
+    let report = json(&selected);
+    assert_eq!(report["refusal"]["code"], "E_NO_NUMERIC_COMPARISONS");
+    assert_eq!(report["alignment"]["skipped_partial_count"], 2);
+    assert_eq!(report["counts"]["numeric_cells_checked"], 0);
+    let invalid = run(
+        &old,
+        &new,
+        &["--key", "id", "--missing-policy", "skip-partial"],
+    );
+    assert_eq!(
+        json(&invalid)["refusal"]["code"],
+        "E_MISSING_POLICY_REQUIRES_OVERLAP"
+    );
+}
+
+#[test]
 fn non_numeric_records_blank_to_numeric_and_numeric_to_blank_as_nullity_flips() {
     let scratch = Scratch::new("flips");
     let (old, new) = flip_pair(&scratch);

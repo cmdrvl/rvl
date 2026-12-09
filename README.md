@@ -333,6 +333,7 @@ rvl <old.csv> <new.csv> [OPTIONS]
 |------|------|---------|-------------|
 | `--key <column>` | string | *(none)* | Align rows by key column value. Without this, rows align by position (1st↔1st, 2nd↔2nd, etc.). |
 | `--key-mode <exact\|overlap>` | string | `exact` | Key-set policy. `exact` requires identical key sets (else `E_KEY_MISMATCH`, whose `next_command` is a runnable `--key-mode overlap` rerun). `overlap` compares continuing keys only, reports `alignment.key_membership` (overlap / old-only / new-only counts), and scopes the verdict to continuing rows; zero overlap refuses `E_NO_OVERLAP`. Needs `--key` or a profile key. |
+| `--missing-policy <refuse\|skip-partial>` | string | `refuse` | In keyed overlap mode, `skip-partial` excludes each numeric-vs-blank cell pair independently. The JSON `alignment` includes the exclusion count, counts by column and direction, and up to ten affected keys (redacted by default). `counts.numeric_cells_checked` counts pairs with numbers on both sides. Zero remaining pairs refuse with `E_NO_NUMERIC_COMPARISONS`. |
 | `--threshold <float>` | float | `0.95` | Coverage target (0 < x ≤ 1.0). The minimum fraction of total numeric change that the top contributors must explain. |
 | `--tolerance <float>` | float | `1e-9` | Per-cell noise floor (x ≥ 0). Absolute deltas ≤ this value are treated as zero. |
 | `--delimiter <delim>` | string | *(auto-detect)* | Force CSV delimiter for both files. See [Delimiter](#delimiter). |

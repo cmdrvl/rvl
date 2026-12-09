@@ -64,6 +64,7 @@ fn make_args(old: &Path, new: &Path) -> Args {
         new_sheet: None,
         key: None,
         key_mode: Default::default(),
+        missing_policy: Default::default(),
         threshold: 0.95,
         tolerance: 1e-9,
         delimiter: None,

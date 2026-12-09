@@ -240,6 +240,12 @@ fn render_example_line(detail: &RefusalDetail, old_name: &str, new_name: &str) -
             }
         }
         RefusalKind::NoNumeric => "Example: no numeric columns in common.".to_string(),
+        RefusalKind::MissingPolicyRequiresOverlap => {
+            "skip-partial requires keyed overlap alignment.".to_owned()
+        }
+        RefusalKind::NoNumericComparisons => {
+            "The aligned inputs share no comparable numeric pairs.".to_owned()
+        }
         RefusalKind::Missingness {
             file,
             record,

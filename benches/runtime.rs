@@ -82,6 +82,7 @@ fn run_case(case: &Case, iterations: u64, warmup: u64) -> f64 {
         new_sheet: None,
         key: case.key.clone(),
         key_mode: Default::default(),
+        missing_policy: Default::default(),
         threshold: 0.95,
         tolerance: 1e-9,
         delimiter: None,
